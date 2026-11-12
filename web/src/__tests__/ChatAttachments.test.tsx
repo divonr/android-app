@@ -142,6 +142,15 @@ function attach(...picked: File[]) {
   fireEvent.change(screen.getByLabelText('Attach file'), { target: { files: picked } })
 }
 
+/** Paste into the composer; false when the composer took the paste for itself. */
+function paste({ files = [], text = '' }: { files?: File[]; text?: string }): boolean {
+  const clipboardData = {
+    getData: (type: string) => (type === 'text/plain' ? text : ''),
+    items: files.map((f) => ({ kind: 'file', type: f.type, getAsFile: () => f })),
+  }
+  return fireEvent.paste(screen.getByPlaceholderText('הקלד הודעה...'), { clipboardData })
+}
+
 const textFile = (name = 'notes.txt', content = 'hello') => new File([content], name, { type: 'text/plain' })
 const drafts = () => screen.queryAllByTestId('draft-attachment')
 const sendButton = () => screen.getByRole('button', { name: 'Send message' })
@@ -320,6 +329,32 @@ describe('ChatPage — attaching files', () => {
     expect(uploads.map((u) => u.file.name)).toEqual(['a.txt', 'b.txt'])
     expect(drafts()).toHaveLength(2)
     expect(screen.getByRole('alert')).toHaveTextContent('big.bin')
+  })
+
+  it('attaches an image pasted into the text field, and leaves the text alone', () => {
+    renderChatPage()
+    typeText('look')
+    const shot = new File(['png'], 'image.png', { type: 'image/png' })
+
+    const handled = !paste({ files: [shot] })
+
+    expect(handled).toBe(true)
+    expect(uploads.map((u) => u.file)).toEqual([shot])
+    expect(drafts()).toHaveLength(1)
+    expect(screen.getByPlaceholderText('הקלד הודעה...')).toHaveValue('look')
+  })
+
+  it('a paste of text, or of a file that is not an image, stays an ordinary paste', () => {
+    renderChatPage()
+    const picture = new File(['png'], 'cells.png', { type: 'image/png' })
+
+    // Copied spreadsheet cells: the text, and a picture of it
+    expect(paste({ files: [picture], text: 'a\tb' })).toBe(true)
+    expect(paste({ files: [textFile()] })).toBe(true)
+    expect(paste({ text: 'plain' })).toBe(true)
+
+    expect(mUpload).not.toHaveBeenCalled()
+    expect(drafts()).toHaveLength(0)
   })
 })
 
