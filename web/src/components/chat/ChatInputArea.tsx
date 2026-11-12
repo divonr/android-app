@@ -7,6 +7,7 @@
  *  - Row: emoji toggle | text field (flex 1) | attach (+) | [WebSearchToggle] | [SendButton / EditButtons]
  *  - ≥3 lines → stacked vertical layout: web search above send/edit
  *  - SelectedFilesPreview (single=list row, multi=thumbnail grid) above the pill
+ *  - An image pasted into the text field (a screenshot, a copied picture) is attached as a file
  *  - Emoji panel under the pill (lazy-loaded): the emoji toggle opens and closes it, showing a
  *    keyboard icon while it is open; Escape and a click outside the composer close it; a picked
  *    emoji goes in at the textarea's caret and the panel stays open
@@ -340,6 +341,8 @@ interface ChatInputAreaProps {
   onRemoveAttachment: (id: string) => void
   onRetryAttachment: (id: string) => void
   onAttachFile: () => void
+  /** Images pasted into the text field, to attach like picked files */
+  onPasteFiles?: (files: File[]) => void
   streaming: boolean
   editingMsg: boolean
   webSearch: boolean
@@ -354,6 +357,22 @@ interface ChatInputAreaProps {
   textareaRef?: React.Ref<HTMLTextAreaElement>
 }
 
+/**
+ * The images of a paste, when the paste is one of images: a screenshot, a picture copied from a
+ * page or an image file. A paste that carries a text too (cells copied from a spreadsheet come
+ * with a rendering of themselves) is a text paste and gives none.
+ */
+export function pastedImages(data: DataTransfer | null): File[] {
+  if (!data || data.getData('text/plain')) return []
+  const images: File[] = []
+  for (const item of Array.from(data.items ?? [])) {
+    if (item.kind !== 'file' || !item.type.startsWith('image/')) continue
+    const file = item.getAsFile()
+    if (file) images.push(file)
+  }
+  return images
+}
+
 const ChatInputArea: React.FC<ChatInputAreaProps> = ({
   inputText,
   onInputChange,
@@ -361,6 +380,7 @@ const ChatInputArea: React.FC<ChatInputAreaProps> = ({
   onRemoveAttachment,
   onRetryAttachment,
   onAttachFile,
+  onPasteFiles,
   streaming,
   editingMsg,
   webSearch,
@@ -643,6 +663,13 @@ const ChatInputArea: React.FC<ChatInputAreaProps> = ({
             value={inputText}
             onChange={(e) => onInputChange(e.target.value)}
             onKeyDown={onKeyDown}
+            onPaste={(e) => {
+              if (!onPasteFiles) return
+              const images = pastedImages(e.clipboardData)
+              if (images.length === 0) return
+              e.preventDefault()
+              onPasteFiles(images)
+            }}
             rows={1}
             style={{
               flex: 1,

@@ -586,12 +586,16 @@ const ChatPage: React.FC = () => {
 
   // Each picked file starts uploading at once (see useDraftAttachments); a file over the size
   // limit — or an empty one — is refused here, before any request
-  const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const picked = Array.from(e.target.files ?? [])
-    if (fileInputRef.current) fileInputRef.current.value = ''
+  const attachFiles = (picked: File[]) => {
     if (picked.length === 0 || !chatId) return
     const rejected = draft.add(picked)
     if (rejected.length > 0) setError(rejected.join(' · '))
+  }
+
+  const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const picked = Array.from(e.target.files ?? [])
+    if (fileInputRef.current) fileInputRef.current.value = ''
+    attachFiles(picked)
   }
 
   // ── Copy ──────────────────────────────────────────────────────────────────
@@ -949,6 +953,7 @@ const ChatPage: React.FC = () => {
         onRemoveAttachment={draft.remove}
         onRetryAttachment={draft.retry}
         onAttachFile={() => fileInputRef.current?.click()}
+        onPasteFiles={attachFiles}
         streaming={busy}
         editingMsg={!!editingMsg}
         webSearch={webSearch}
