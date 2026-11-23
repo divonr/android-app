@@ -38,6 +38,11 @@ export interface SettledSegment extends StreamSegment {
 export interface StreamState extends StreamSegment {
   streaming: boolean
   settled: SettledSegment[]
+  /**
+   * The run ended and its last text is settled: shown only until the reload that brings the
+   * saved reply — nothing more will stream.
+   */
+  ended?: boolean
 }
 
 const EMPTY_SEGMENT: StreamSegment = {
@@ -82,6 +87,11 @@ export function isEmptySegment(s: StreamSegment): boolean {
 export function settleSegment<S extends StreamState>(s: S, id: number): S {
   if (isEmptySegment(s)) return s
   return { ...s, ...EMPTY_SEGMENT, settled: [...s.settled, { ...segmentOf(s), id }] }
+}
+
+/** The run ended with its reply saved: its last segment waits, settled, for the final reload. */
+export function endStream<S extends StreamState>(s: S, id: number): S {
+  return { ...settleSegment(s, id), ended: true }
 }
 
 /** The reload after `messages_added` number [id] finished: its segment is in the chat now. */
