@@ -58,7 +58,8 @@
   display: flex;
   flex-direction: column;
   gap: 0;
-  scroll-behavior: smooth;
+  /* No scroll-behavior here: following a streaming reply and keeping a reader's place are
+     immediate (ChatPage sets scrollTop); the scroll buttons ask for a smooth scroll themselves */
 }
 
 .emptyChat {

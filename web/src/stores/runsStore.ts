@@ -24,6 +24,7 @@ import type { RunStreamEvent } from '../api/runs'
 import type { StreamState } from '../utils/streamState'
 import {
   dropSettled,
+  endStream,
   nextSegmentId,
   reduceStream,
   settleSegment,
@@ -174,6 +175,7 @@ export const useRunsStore = create<RunsStoreState>((set, get) => {
           return
         }
         // Keep the streamed text until the saved reply is loaded
+        updateRun(runId, (run) => endStream(run, nextSegmentId()))
         void reloadFor(chatId).then(() => removeRun(runId))
         return
       }

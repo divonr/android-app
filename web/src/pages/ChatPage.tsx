@@ -8,6 +8,7 @@
 
 import React, {
   useEffect,
+  useLayoutEffect,
   useState,
   useRef,
   useCallback,
@@ -39,6 +40,7 @@ import { messageDisplayText } from '../utils/attachments'
 import {
   EMPTY_STREAM,
   dropSettled,
+  endStream,
   isEmptySegment,
   nextSegmentId,
   reduceStream,
@@ -73,6 +75,8 @@ import ToolCallBlock from '../components/chat/ToolCallBlock'
 import ChatInputArea from '../components/chat/ChatInputArea'
 import { MdArrowUpward, MdArrowDownward } from '../ui/icons'
 import { messageDayKey, formatDayLabel } from '../utils/chatDates'
+import { handoffTop, nextPinned } from '../utils/chatScroll'
+import type { TailGeometry } from '../utils/chatScroll'
 
 // ─── Streaming state ──────────────────────────────────────────────────────────
 
@@ -168,6 +172,19 @@ const ChatPage: React.FC = () => {
   // ── Refs ─────────────────────────────────────────────────────────────────
   const messagesRef = useRef<HTMLDivElement>(null)
   const bottomRef = useRef<HTMLDivElement>(null)
+  const bubbleRef = useRef<HTMLDivElement>(null)
+  const settledEndRef = useRef<HTMLDivElement>(null)
+  // The list follows its bottom (a streaming reply, new messages) until the user scrolls up
+  const pinnedRef = useRef(true)
+  /** The list's scroll position as of the last scroll event (or the last one set here). */
+  const lastTopRef = useRef(0)
+  /** The tail as last laid out, and what it showed. */
+  const tailRef = useRef<{
+    chatId: string | undefined
+    messages: Message[] | undefined
+    settledKey: string
+    geometry: TailGeometry
+  } | null>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
 
@@ -209,12 +226,13 @@ const ChatPage: React.FC = () => {
   // Leaving the chat (or the page) while the tab's own reply streams: stop reading it — the
   // run goes on at the server and is followed through the account-level stream from here on
   useEffect(() => () => {
+    // (Also drops an ended reply still waiting for its reload)
+    setStream(EMPTY_STREAM)
     const own = ownStreamRef.current
     if (!own) return
     ownStreamRef.current = null
     own.handle?.abort()
     if (own.runId) useRunsStore.getState().release(own.runId, own.chatId)
-    setStream(EMPTY_STREAM)
   }, [chatId])
 
   // A foreign run of this chat failed
@@ -224,19 +242,47 @@ const ChatPage: React.FC = () => {
     useRunsStore.getState().clearError(chatId)
   }, [chatId, foreignError])
 
-  // ── Autoscroll while streaming ───────────────────────────────────────────
+  // ── Scroll position while streaming ──────────────────────────────────────
+  // Android's stable streaming list (ChatScreen.kt), see utils/chatScroll: at the bottom the
+  // list follows the reply; scrolled up, what is being read stays exactly where it is.
 
-  useEffect(() => {
-    if (busy) {
-      bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
+  useLayoutEffect(() => {
+    const el = messagesRef.current
+    if (!el) {
+      tailRef.current = null
+      return
     }
-  }, [live?.partialText, busy])
+    // Position of a node's top edge inside the scrolled content
+    const topOf = (node: HTMLElement | null): number | null =>
+      node ? node.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop : null
+    const messagesEnd = topOf(bubbleRef.current) ?? topOf(bottomRef.current) ?? 0
+    const cur = {
+      chatId,
+      messages: currentChat?.messages,
+      settledKey: live ? live.settled.map((seg) => seg.id).join(',') : '',
+      geometry: { messagesEnd, settledEnd: topOf(settledEndRef.current) ?? messagesEnd },
+    }
+    const prev = tailRef.current
+    tailRef.current = cur
+    // Another chat opens at its end
+    if (!prev || prev.chatId !== chatId) pinnedRef.current = true
 
-  useEffect(() => {
-    if (!busy) {
-      bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
+    let top: number | null = null
+    if (pinnedRef.current) {
+      top = el.scrollHeight - el.clientHeight
+    } else if (
+      prev &&
+      prev.geometry.settledEnd > prev.geometry.messagesEnd &&
+      (prev.messages !== cur.messages || prev.settledKey !== cur.settledKey)
+    ) {
+      // Saved text is being handed over from the bubble to the messages it became
+      top = handoffTop(lastTopRef.current, prev.geometry, cur.geometry)
     }
-  }, [currentChat?.messages?.length]) // eslint-disable-line react-hooks/exhaustive-deps
+    if (top !== null) {
+      el.scrollTop = top
+      lastTopRef.current = el.scrollTop
+    }
+  }, [chatId, currentChat?.messages, live, showReplyButton])
 
   // ── Scroll button visibility ─────────────────────────────────────────────
 
@@ -245,6 +291,8 @@ const ChatPage: React.FC = () => {
     if (!el) return
     const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight
     const distFromTop = el.scrollTop
+    pinnedRef.current = nextPinned(pinnedRef.current, lastTopRef.current, distFromTop, distFromBottom)
+    lastTopRef.current = distFromTop
     setShowScrollDown(distFromBottom > 150)
     setShowScrollUp(distFromTop > 150)
 
@@ -265,13 +313,6 @@ const ChatPage: React.FC = () => {
   useEffect(() => () => {
     if (floatingDayTimerRef.current) clearTimeout(floatingDayTimerRef.current)
   }, [])
-
-  useEffect(() => {
-    const el = messagesRef.current
-    if (!el) return
-    el.addEventListener('scroll', handleScroll, { passive: true })
-    return () => el.removeEventListener('scroll', handleScroll)
-  }, [handleScroll])
 
   // ── Tools (for QuickSettingsBar dropdown + stream requests) ──────────────
   // Mirrors ChatViewModel.getEnabledToolIds(): integrations-enabled tools, plus
@@ -335,6 +376,8 @@ const ChatPage: React.FC = () => {
       const own: OwnStream = { chatId: forChat, handle: null, runId: null, stopRequested: false }
       ownStreamRef.current = own
       setStream({ ...EMPTY_STREAM, streaming: true })
+      // Sending (or regenerating) shows the reply from its start
+      pinnedRef.current = true
 
       const active = () => ownStreamRef.current === own
       const content = (type: string) => (e: object) => {
@@ -347,6 +390,22 @@ const ChatPage: React.FC = () => {
         ownStreamRef.current = null
         setStream(EMPTY_STREAM)
         return true
+      }
+
+      /**
+       * The run ended with its reply saved. What streamed stays on screen until the reload
+       * brings it as messages, so the list never loses its end under a reader in between.
+       */
+      const saved = () => {
+        if (own.runId) useRunsStore.getState().finishOwn(own.runId)
+        if (!active()) return
+        ownStreamRef.current = null
+        const segment = nextSegmentId()
+        setStream((s) => endStream(s, segment))
+        void Promise.resolve(loadChat(forChat)).finally(() => {
+          // (A request started meanwhile has a stream state of its own)
+          setStream((s) => (s.ended ? EMPTY_STREAM : s))
+        })
       }
 
       const cbs: StreamCallbacks = {
@@ -373,9 +432,9 @@ const ChatPage: React.FC = () => {
             setStream((s) => dropSettled(s, segment))
           })
         },
-        onComplete: () => { if (end()) loadChat(forChat) },
+        onComplete: saved,
         // Stopped: what the server kept (the partial reply, tool messages) is in the chat
-        onCancelled: () => { if (end()) loadChat(forChat) },
+        onCancelled: saved,
         onError: (e) => { if (end()) setError(e.error) },
         onStreamLost: (e) => {
           // The connection broke, not the run: follow it through the account-level stream
@@ -485,6 +544,7 @@ const ChatPage: React.FC = () => {
     // Files without a text: the text is empty
     const text = inputText.trim() ? inputText : ''
     if (multiMessageMode) {
+      pinnedRef.current = true
       bufferMessage(text, atts)
     } else {
       doSend(text, atts)
@@ -696,6 +756,7 @@ const ChatPage: React.FC = () => {
   // ── Scroll helpers ────────────────────────────────────────────────────────
 
   const scrollToBottom = () => {
+    pinnedRef.current = true
     messagesRef.current?.scrollTo({ top: messagesRef.current.scrollHeight, behavior: 'smooth' })
   }
   const scrollToTop = () => {
@@ -801,7 +862,7 @@ const ChatPage: React.FC = () => {
       )}
 
       {/* ── Message list ─── */}
-      <div className={styles.messages} ref={messagesRef}>
+      <div className={styles.messages} ref={messagesRef} onScroll={handleScroll}>
         {messages.length === 0 && !busy && (
           <div className={styles.emptyChat}>
             <div className={styles.emptyChatIcon}>💬</div>
@@ -849,8 +910,8 @@ const ChatPage: React.FC = () => {
         )}
 
         {/* ── Streaming partial assistant bubble ─── */}
-        {live && (
-          <div className={styles.streamingBubble}>
+        {live && !(live.ended && live.settled.length === 0) && (
+          <div className={styles.streamingBubble} ref={bubbleRef}>
             {streamSegments(live).map((seg, si, all) => (
               <React.Fragment key={si === all.length - 1 ? 'live' : `settled-${live.settled[si].id}`}>
                 {/* ThoughtsBubble during / after thinking */}
@@ -886,11 +947,14 @@ const ChatPage: React.FC = () => {
                     <span style={{ whiteSpace: 'pre-wrap' }}>{seg.partialText}</span>
                   </div>
                 )}
+
+                {/* Where the saved text ends (measured for the reader's place, see chatScroll) */}
+                {si === live.settled.length - 1 && <div ref={settledEndRef} />}
               </React.Fragment>
             ))}
 
             {/* Typing indicator dots when waiting for the (next) first token */}
-            {isEmptySegment(live) && (
+            {isEmptySegment(live) && !live.ended && (
               <div className={styles.streamingDots}>
                 <span /><span /><span />
               </div>

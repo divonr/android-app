@@ -135,7 +135,7 @@ describe('runsStore', () => {
     list.mockResolvedValue(history(chat('c1', 'Generated title')))
 
     runs().applyEvent(ev(type, type === 'complete' ? { text: 'answer', messageId: 'm' } : {}))
-    expect(shown()?.partialText).toBe('answer') // still shown while the reload runs
+    expect(shown()?.settled[0]?.partialText).toBe('answer') // still shown while the reload runs
     await flush()
     expect(get).toHaveBeenCalledWith('c1')
     expect(useChatStore.getState().history?.chat_history[0].preview_name).toBe('Generated title')
