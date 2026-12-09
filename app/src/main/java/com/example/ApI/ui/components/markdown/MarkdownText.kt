@@ -330,6 +330,9 @@ internal fun RenderTextWithInlineLatex(
         var currentIndex = 0
         val textString = text.text
         val regex = """\[LATEX:(latex_\d+)\]""".toRegex()
+        // Each placeholder replaced: its range in [text] and the length of what took its place,
+        // so the styles and annotations of [text] can be moved to where their text now is
+        val replacements = mutableListOf<Triple<Int, Int, Int>>()
         
         regex.findAll(textString).forEach { match ->
             // Append text before the match
@@ -340,7 +343,8 @@ internal fun RenderTextWithInlineLatex(
             // Extract the ID and get the corresponding LaTeX content
             val id = match.groupValues[1]
             val latexContent = inlineLatexContent[id] ?: ""
-            
+            val replacedAt = length
+
             if (latexContent.isNotEmpty()) {
                 // Append inline LaTeX using annotated spans (handles letters in super/sub scripts)
                 val startBefore = length
@@ -356,33 +360,44 @@ internal fun RenderTextWithInlineLatex(
                 )
             }
             
+            replacements.add(Triple(match.range.first, match.range.last + 1, length - replacedAt))
             currentIndex = match.range.last + 1
         }
-        
+
         // Append any remaining text after the last match
         if (currentIndex < textString.length) {
             append(textString.substring(currentIndex))
         }
         
+        // A position in [text] → the same position here (a placeholder is rarely as long as the
+        // LaTeX drawn in its place; an unmoved style past one would end beyond the text and crash)
+        val newLength = length
+        fun mapIndex(index: Int, isEnd: Boolean): Int {
+            var delta = 0
+            for ((start, end, replacedLength) in replacements) {
+                when {
+                    index >= end -> delta += replacedLength - (end - start)
+                    index > start -> return (start + delta + if (isEnd) replacedLength else 0).coerceIn(0, newLength)
+                    else -> break
+                }
+            }
+            return (index + delta).coerceIn(0, newLength)
+        }
+
         // Copy URL annotations from the original text
         text.getStringAnnotations(0, text.length).forEach { annotation ->
             if (annotation.tag == "URL") {
-                addStringAnnotation(
-                    tag = annotation.tag,
-                    annotation = annotation.item,
-                    start = annotation.start,
-                    end = annotation.end
-                )
+                val start = mapIndex(annotation.start, isEnd = false)
+                val end = mapIndex(annotation.end, isEnd = true)
+                if (start < end) addStringAnnotation(tag = annotation.tag, annotation = annotation.item, start = start, end = end)
             }
         }
 
-        // Copy span styles from the original text (for link colors, underlines, etc.)
+        // Copy span styles from the original text (bold, code, link colors, underlines, etc.)
         text.spanStyles.forEach { spanStyle ->
-            addStyle(
-                spanStyle.item,
-                spanStyle.start,
-                spanStyle.end
-            )
+            val start = mapIndex(spanStyle.start, isEnd = false)
+            val end = mapIndex(spanStyle.end, isEnd = true)
+            if (start < end) addStyle(spanStyle.item, start, end)
         }
     }
     
