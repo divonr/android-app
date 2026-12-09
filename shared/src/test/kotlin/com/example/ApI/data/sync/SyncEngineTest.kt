@@ -5,6 +5,7 @@ import com.example.ApI.data.model.ApiKey
 import com.example.ApI.data.model.AppSettings
 import com.example.ApI.data.model.Chat
 import com.example.ApI.data.model.UserChatHistory
+import com.example.ApI.data.repository.ChatFiles
 import com.example.ApI.data.repository.ChatHistoryManager
 import com.example.ApI.data.repository.MigrationResult
 import com.example.ApI.util.SyncHolds
@@ -213,18 +214,26 @@ class SyncEngineTest {
         assertEquals(1L, e.changeTick.value)
     }
 
-    // ── Held files: local chat history rebuilt from an unreadable copy ─────────
+    // ── Held files: an unreadable chat file ────────────────────────────────────
 
     private fun chats(vararg names: String) =
         UserChatHistory("u", names.map { Chat(chat_id = it, preview_name = it, messages = emptyList()) })
 
+    /** The file of chat [chatId] of user u. */
+    private fun chatFileName(chatId: String) = ChatFiles.chatFileName("u", chatId)
+
+    /** The names of the chats on the server (from every chat file of u), sorted; null: none. */
+    private fun serverChats(): List<String>? =
+        StoredChatHistory.onServer(fake, "u")?.chat_history?.map { it.preview_name }?.sorted()
+
     @Test
-    fun `a held chat history is never uploaded as is - pull merges it into the remote copy`(): Unit = runBlocking {
-        val remote = json.encodeToString(chats("c0", "c1", "c2"))
-        fake.seed("chat_history_u.json", remote, updatedAt = 10_000L)
+    fun `a held chat file is never uploaded as is - pull replaces it with the remote copy`(): Unit = runBlocking {
+        val remote = json.encodeToString(chats("c0"))
+        val name = chatFileName("c0")
+        fake.seed(name, remote, updatedAt = 10_000L)
         // Previously synced, with an upload still pending, then the local file got corrupted
-        SyncState(tempDir, json).apply { load(); markPulled("chat_history_u.json", 10_000L); markDirty("chat_history_u.json"); save() }
-        val file = File(tempDir, "chat_history_u.json")
+        SyncState(tempDir, json).apply { load(); markPulled(name, 10_000L); markDirty(name); save() }
+        val file = File(tempDir, name)
         file.writeText(remote.dropLast(5))
 
         val engine = engine()
@@ -232,25 +241,24 @@ class SyncEngineTest {
         m.createNewChat("u", "new")
         assertTrue(SyncHolds.isHeld(file))
         engine.onFileWritten(file) // even a direct trigger must not upload the held file
-        assertNull(fake.awaitPut("chat_history_u.json", timeoutMs = 1500), "held file was uploaded")
+        assertNull(fake.awaitPut(name, timeoutMs = 1500), "held file was uploaded")
 
         engine.pull()
 
-        val local = json.decodeFromString(UserChatHistory.serializer(), file.readText())
-        assertEquals(setOf("c0", "c1", "c2", "new"), local.chat_history.map { it.preview_name }.toSet(),
-            "reconcile must be a union: remote chats are not deleted by the rebuilt local copy")
+        assertEquals(remote, file.readText())
         assertFalse(SyncHolds.isHeld(file), "hold released after reconciling")
-        val uploaded = fake.awaitPut("chat_history_u.json")
-        assertEquals(setOf("c0", "c1", "c2", "new"),
-            json.decodeFromString(UserChatHistory.serializer(), uploaded!!).chat_history.map { it.preview_name }.toSet())
-        assertTrue(tempDir.listFiles()!!.any { it.name.startsWith("chat_history_u.json.corrupt-") })
+        assertEquals(setOf("c0", "new"), m.loadChatHistory("u").chat_history.map { it.preview_name }.toSet())
+        assertEquals(listOf("c0", "new"), serverChats())
+        assertNull(fake.versions(name).firstOrNull { it.updatedAt != 10_000L }, "the held file was never uploaded")
+        assertTrue(tempDir.listFiles()!!.any { it.name.startsWith("$name.corrupt-") })
     }
 
     @Test
     fun `a held file that is still unreadable adopts the remote copy`(): Unit = runBlocking {
         val remote = json.encodeToString(chats("c0"))
-        fake.seed("chat_history_u.json", remote, updatedAt = 10_000L)
-        val file = File(tempDir, "chat_history_u.json")
+        val name = chatFileName("c0")
+        fake.seed(name, remote, updatedAt = 10_000L)
+        val file = File(tempDir, name)
         file.writeText("{garbage")
         ChatHistoryManager(tempDir, json).loadChatHistory("u")
         assertTrue(SyncHolds.isHeld(file))
@@ -260,12 +268,12 @@ class SyncEngineTest {
         assertEquals(remote, file.readText())
         assertFalse(SyncHolds.isHeld(file))
         assertTrue(fake.putBodies.isEmpty(), "adopting the remote copy must not upload")
-        assertEquals(1, tempDir.listFiles()!!.count { it.name.startsWith("chat_history_u.json.corrupt-") }, "corrupt bytes kept once")
+        assertEquals(1, tempDir.listFiles()!!.count { it.name.startsWith("$name.corrupt-") }, "corrupt bytes kept once")
     }
 
     @Test
-    fun `a held file with no remote copy is released and uploaded`(): Unit = runBlocking {
-        val file = File(tempDir, "chat_history_u.json")
+    fun `a held chat file with no remote copy stays local - the other chats sync`(): Unit = runBlocking {
+        val file = File(tempDir, chatFileName("lost"))
         file.writeText("{garbage")
         val m = ChatHistoryManager(tempDir, json)
         m.createNewChat("u", "only")
@@ -273,9 +281,10 @@ class SyncEngineTest {
 
         engine().pull()
 
-        assertFalse(SyncHolds.isHeld(file))
-        val uploaded = fake.awaitPut("chat_history_u.json")
-        assertEquals(listOf("only"), json.decodeFromString(UserChatHistory.serializer(), uploaded!!).chat_history.map { it.preview_name })
+        assertTrue(SyncHolds.isHeld(file))
+        assertEquals("{garbage", file.readText())
+        assertNull(fake.content(file.name), "an unreadable file is never uploaded")
+        assertEquals(listOf("only"), serverChats())
     }
 
     @Test
@@ -298,24 +307,25 @@ class SyncEngineTest {
     fun `a debounced upload is a CAS put on the base version and records the new base`(): Unit = runBlocking {
         val e = engine(debounceMs = 50)
         val m = ChatHistoryManager(tempDir, json, onFileWritten = e::onFileWritten)
-        m.createNewChat("u", "first")
-        val first = fake.awaitPut("chat_history_u.json")
+        val chatId = m.createNewChat("u", "first").chat_id
+        val name = chatFileName(chatId)
+        val first = fake.awaitPut(name)
         assertNotNull(first)
-        val v1 = fake.blob("chat_history_u.json")!!.updatedAt
-        assertEquals(v1, awaitState { it.baseServerVersion("chat_history_u.json") == v1 }.baseServerVersion("chat_history_u.json"))
+        val v1 = fake.blob(name)!!.updatedAt
+        assertEquals(v1, awaitState { it.baseServerVersion(name) == v1 }.baseServerVersion(name))
 
         fake.putBodies.clear()
-        m.createNewChat("u", "second")
-        assertNotNull(fake.awaitPut("chat_history_u.json"))
-        val versions = fake.versions("chat_history_u.json")
+        m.updateChatSystemPrompt("u", chatId, "second")
+        assertNotNull(fake.awaitPut(name))
+        val versions = fake.versions(name)
         assertEquals(2, versions.size)
         assertTrue(versions[0].updatedAt > v1, "versions strictly increase")
         awaitState {
-            it.baseServerVersion("chat_history_u.json") == versions[0].updatedAt &&
-                File(tempDir, "sync_base/chat_history_u.json").let { f -> f.exists() && f.readText() == File(tempDir, "chat_history_u.json").readText() }
+            it.baseServerVersion(name) == versions[0].updatedAt &&
+                File(tempDir, "sync_base/$name").let { f -> f.exists() && f.readText() == File(tempDir, name).readText() }
         }
-        assertEquals(sha256Hex(File(tempDir, "chat_history_u.json").readText()), state().entry("chat_history_u.json")!!.baseLocalSha)
-        assertEquals(File(tempDir, "chat_history_u.json").readText(), File(tempDir, "sync_base/chat_history_u.json").readText(),
+        assertEquals(sha256Hex(File(tempDir, name).readText()), state().entry(name)!!.baseLocalSha)
+        assertEquals(File(tempDir, name).readText(), File(tempDir, "sync_base/$name").readText(),
             "base snapshot = the uploaded content")
     }
 
@@ -331,8 +341,7 @@ class SyncEngineTest {
         settings = syncApiKeysOn
         e.pull()
 
-        assertEquals(listOf("offline"),
-            json.decodeFromString(UserChatHistory.serializer(), fake.content("chat_history_u.json")!!).chat_history.map { it.preview_name })
+        assertEquals(listOf("offline"), serverChats())
     }
 
     @Test
@@ -344,12 +353,11 @@ class SyncEngineTest {
         m.createNewChat("u", "b")
         fake.failNextPuts.set(1)
         e.flushPendingUploads()
-        assertEquals(1, json.decodeFromString(UserChatHistory.serializer(), fake.content("chat_history_u.json")!!).chat_history.size)
+        assertEquals(listOf("a"), serverChats())
 
         e.pull()
 
-        assertEquals(listOf("a", "b"),
-            json.decodeFromString(UserChatHistory.serializer(), fake.content("chat_history_u.json")!!).chat_history.map { it.preview_name })
+        assertEquals(listOf("a", "b"), serverChats())
     }
 
     @Test
@@ -358,17 +366,18 @@ class SyncEngineTest {
         val m = ChatHistoryManager(tempDir, json, onFileWritten = e::onFileWritten)
         m.createNewChat("u", "a")
         e.pull()
-        m.createNewChat("u", "b")
+        val name = chatFileName(m.createNewChat("u", "b").chat_id)
         fake.loseNextPutResponses.set(1)
         e.flushPendingUploads()  // applied on the server, but the engine saw a 500
-        val afterLost = fake.versions("chat_history_u.json").size
+        val afterLost = fake.versions(name).size
+        assertEquals(1, afterLost)
 
         e.pull()
 
-        assertEquals(afterLost, fake.versions("chat_history_u.json").size, "the retry must be a no-op")
-        val entry = state().entry("chat_history_u.json")!!
-        assertEquals(fake.blob("chat_history_u.json")!!.updatedAt, entry.baseServerVersion)
-        assertEquals(sha256Hex(File(tempDir, "chat_history_u.json").readText()), entry.baseLocalSha)
+        assertEquals(afterLost, fake.versions(name).size, "the retry must be a no-op")
+        val entry = state().entry(name)!!
+        assertEquals(fake.blob(name)!!.updatedAt, entry.baseServerVersion)
+        assertEquals(sha256Hex(File(tempDir, name).readText()), entry.baseLocalSha)
     }
 
     @Test
@@ -380,11 +389,11 @@ class SyncEngineTest {
         m.createNewChat("u", "b")
         fake.conflictNextPuts.set(100)
         e.pull()  // must terminate
-        assertEquals(1, json.decodeFromString(UserChatHistory.serializer(), fake.content("chat_history_u.json")!!).chat_history.size)
+        assertEquals(listOf("a"), serverChats())
 
         fake.conflictNextPuts.set(0)
         e.pull()
-        assertEquals(2, json.decodeFromString(UserChatHistory.serializer(), fake.content("chat_history_u.json")!!).chat_history.size)
+        assertEquals(listOf("a", "b"), serverChats())
     }
 
     @Test
@@ -425,7 +434,7 @@ class SyncEngineTest {
         e.pull()
         e.pull()
         assertEquals(0L, e.changeTick.value, "uploading local changes is not a local change")
-        fake.seed("chat_history_u.json", json.encodeToString(chats("x")))
+        fake.seed(chatFileName("x"), json.encodeToString(chats("x")))
         e.pull()
         assertEquals(1L, e.changeTick.value)
         e.pull()
@@ -450,7 +459,7 @@ class SyncEngineTest {
         e.clearReauth()
         e.pull()
         assertFalse(e.needsReauth.value)
-        assertNotNull(fake.content("chat_history_u.json"))
+        assertEquals(listOf("a"), serverChats())
     }
 
     @Test
@@ -460,8 +469,8 @@ class SyncEngineTest {
         m.createNewChat("u", "a")
         fake.failNextManifests.set(1)
         e.pull()
-        assertNull(fake.content("chat_history_u.json"))
-        assertNotNull(fake.awaitPut("chat_history_u.json", timeoutMs = 3000), "retry pull did not upload")
+        assertNull(serverChats())
+        assertNotNull(fake.awaitPut(chatFileName(m.loadChatHistory("u").chat_history.single().chat_id), timeoutMs = 3000), "retry pull did not upload")
     }
 
     // ── Accounts ──────────────────────────────────────────────────────────────
@@ -470,30 +479,30 @@ class SyncEngineTest {
     fun `a renamed local user keeps the signed-in account's sync state`(): Unit = runBlocking {
         var settings = syncApiKeysOn
         val e = engine(debounceMs = SimDevice.MANUAL) { settings }
-        ChatHistoryManager(tempDir, json).createNewChat("u", "a")
+        val name = chatFileName(ChatHistoryManager(tempDir, json).createNewChat("u", "a").chat_id)
         e.pull()
-        assertTrue(File(tempDir, "sync_base/chat_history_u.json").exists())
+        assertTrue(File(tempDir, "sync_base/$name").exists())
         assertEquals("u", e.syncStateAccount())
 
         // Same token, same server account: not a switch (a real switch goes through prepareForSignIn)
         settings = settings.copy(current_user = "other")
         e.pull()
         assertEquals("u", e.syncStateAccount())
-        assertNotNull(state().entry("chat_history_u.json"), "bases dropped by a rename")
-        assertTrue(File(tempDir, "sync_base/chat_history_u.json").exists())
+        assertNotNull(state().entry(name), "bases dropped by a rename")
+        assertTrue(File(tempDir, "sync_base/$name").exists())
     }
 
     @Test
     fun `signing into another account resets the state with its snapshots`(): Unit = runBlocking {
         val e = engine(debounceMs = SimDevice.MANUAL) { syncApiKeysOn }
-        ChatHistoryManager(tempDir, json).createNewChat("u", "a")
+        val name = chatFileName(ChatHistoryManager(tempDir, json).createNewChat("u", "a").chat_id)
         e.pull()
-        assertTrue(File(tempDir, "sync_base/chat_history_u.json").exists())
+        assertTrue(File(tempDir, "sync_base/$name").exists())
 
         e.prepareForSignIn("other", MigrationResult.Switched("other", previousUsername = "u"))
         assertEquals("other", e.syncStateAccount())
-        assertNull(state().entry("chat_history_u.json"), "old account's bases dropped")
-        assertFalse(File(tempDir, "sync_base/chat_history_u.json").exists())
+        assertNull(state().entry(name), "old account's bases dropped")
+        assertFalse(File(tempDir, "sync_base/$name").exists())
         assertTrue(state().shouldAdoptRemote("app_settings.json"))
         assertNotNull(state().adoptRemoteBaseSha("app_settings.json"))
     }

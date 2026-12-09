@@ -4,7 +4,9 @@ import com.example.ApI.data.model.AppSettings
 import com.example.ApI.data.model.RemoteSyncSettings
 import com.example.ApI.data.repository.MigrationResult
 import com.example.ApI.data.sync.merge.SyncFileMerger
+import com.example.ApI.data.repository.ChatFiles
 import com.example.ApI.util.AppLogger
+import com.example.ApI.util.FileStamp
 import com.example.ApI.util.AtomicFiles
 import com.example.ApI.util.FileLocks
 import com.example.ApI.util.SyncHolds
@@ -344,6 +346,11 @@ class SyncEngine(
 
     // ── Internal helpers ──────────────────────────────────────────────────────
 
+    /** A local file's stamp when it was last found equal to its base (server version, local sha). */
+    private data class VerifiedStamp(val stamp: FileStamp, val serverVersion: Long, val localSha: String?)
+
+    private val verifiedStamps = java.util.concurrent.ConcurrentHashMap<String, VerifiedStamp>()
+
     private fun buildClient(settings: AppSettings): RemoteStorageClient =
         RemoteStorageClient(
             baseUrl = settings.remoteSync.serverBaseUrl,
@@ -351,13 +358,16 @@ class SyncEngine(
         )
 
     /**
-     * The set of filenames we should sync for the current user.
+     * The fixed set of filenames we should sync for the current user, in sync order; besides
+     * them every chat file of the user is synced ([ChatFiles.isChatFile]).  The groups come
+     * first, so the chats a pull brings in find their groups.  The legacy single chat history
+     * file is not synced: it is split into the chat files ([ChatFiles]).
      * Evaluated fresh each call so it automatically picks up user switches.
      */
     private fun trackedFilenames(settings: AppSettings): Set<String> {
         val u = settings.current_user
         return buildSet {
-            add("chat_history_$u.json")
+            add(ChatFiles.groupsFileName(u))
             add(APP_SETTINGS)
             add("custom_providers_$u.json")
             add("full_custom_providers_$u.json")
@@ -372,7 +382,7 @@ class SyncEngine(
     }
 
     private fun isTracked(filename: String, settings: AppSettings): Boolean =
-        filename in trackedFilenames(settings)
+        filename in trackedFilenames(settings) || ChatFiles.isChatFile(filename, settings.current_user)
 
     /**
      * Make sure the sync state belongs to an account: a legacy state (no account recorded) is
@@ -591,10 +601,16 @@ class SyncEngine(
         // Index by filename for O(1) lookup
         val remoteIndex = manifestEntries.associateBy { it.filename }
 
+        // Every chat file of the user, here or on the server (after the fixed files)
+        val chatFiles = sortedSetOf<String>().apply {
+            ChatFiles.listChatFiles(internalDir, settings.current_user).mapTo(this) { it.name }
+            manifestEntries.mapNotNullTo(this) { e -> e.filename.takeIf { ChatFiles.isChatFile(it, settings.current_user) } }
+        }
+
         var anythingChanged = false
         var incomplete = false
         try {
-            for (filename in tracked) {
+            for (filename in tracked + chatFiles) {
                 val sync = FileSync(client, settings, filename, uploadOnly = false, generation = generation)
                 try {
                     if (!sync.run(remoteIndex[filename])) incomplete = true
@@ -667,6 +683,25 @@ class SyncEngine(
 
         private fun stale(): Boolean = syncState.generation != generation
 
+        /**
+         * Whether neither side changed since this file was last found equal to its base: the
+         * server still has the base version and the local file has the stamp it had then.  Saves
+         * reading (and hashing) every unchanged file on every pull.
+         */
+        private fun unchangedSinceVerified(meta: BlobMeta, stamp: FileStamp): Boolean {
+            val entry = syncState.entry(filename) ?: return false
+            if (entry.dirty || syncState.shouldAdoptRemote(filename)) return false
+            if (meta.updated_at != entry.baseServerVersion || meta.sha != entry.baseServerSha) return false
+            return verifiedStamps[filename] == VerifiedStamp(stamp, meta.updated_at, entry.baseLocalSha)
+        }
+
+        /** The local file (stamp taken before it was read) equals the base at [meta]. */
+        private fun verified(meta: BlobMeta, stamp: FileStamp?) {
+            val entry = syncState.entry(filename) ?: return
+            if (stamp == null || entry.baseServerVersion != meta.updated_at) return
+            verifiedStamps[filename] = VerifiedStamp(stamp, meta.updated_at, entry.baseLocalSha)
+        }
+
         private suspend fun attempt(meta: BlobMeta?): Restart? {
             if (stale()) return null
             val held = SyncHolds.isHeld(file)
@@ -674,6 +709,9 @@ class SyncEngine(
                 AppLogger.w("[$TAG] $filename: sync held (rebuilt from an unreadable copy), not uploading")
                 return null
             }
+            // Taken before the read: a write after it gives the file another stamp
+            val stamp = FileStamp.of(file)
+            if (!held && meta != null && stamp != null && unchangedSinceVerified(meta, stamp)) return null
             val local = readLocal()
             if (local == null && uploadOnly) return null
             val localForm = local?.let { uploadForm(filename, it) }
@@ -698,6 +736,7 @@ class SyncEngine(
             if (localForm != null && sha256Hex(localForm) == meta.sha) {
                 if (held) SyncHolds.release(file)
                 record(meta, localForm)
+                verified(meta, stamp)
                 return null
             }
 
@@ -718,7 +757,12 @@ class SyncEngine(
                     syncState.updateServerVersion(filename, meta.updated_at, meta.sha, generation)
                 }
                 val localChanged = entry.baseLocalSha == null || sha256Hex(localForm) != entry.baseLocalSha
-                if (!localChanged) return null
+                if (!localChanged) {
+                    // A rewrite with the same content: the base is current again
+                    if (entry.dirty) record(meta, localForm)
+                    if (!held) verified(meta, stamp)
+                    return null
+                }
                 // 4. Only local changed: upload it on top of the base version
                 if (!SyncFileMerger.isValid(filename, localForm, json)) {
                     AppLogger.e("[$TAG] $filename: local copy does not parse; not uploading it", IOException(file.path))

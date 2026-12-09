@@ -105,12 +105,13 @@ class StorageHardeningTest {
     fun `an unchanged transform writes nothing`() {
         val m = manager()
         m.createNewChat("u", "a")
-        val before = File(dir, "chat_history_u.json").readText()
+        fun stored() = dir.listFiles()!!.filter { it.name.startsWith("chat_") }.associate { it.name to it.readText() }
+        val before = stored()
         written.clear()
         m.updateChatHistory("u") { it }
         GroupProjectManager(m).addChatToGroup("u", "missing", "no-such-group")
         assertTrue(written.isEmpty())
-        assertEquals(before, File(dir, "chat_history_u.json").readText())
+        assertEquals(before, stored())
     }
 
     // ── user_name normalization (B1) ──────────────────────────────────────────
@@ -128,39 +129,41 @@ class StorageHardeningTest {
         m.saveChatHistory(m.loadChatHistory("alice"))
         GroupProjectManager(m).createNewGroup("alice", "g")
 
-        assertFalse(File(dir, "chat_history_default.json").exists())
-        val raw = json.decodeFromString<UserChatHistory>(File(dir, "chat_history_alice.json").readText())
-        assertEquals("alice", raw.user_name)
-        assertEquals(listOf("old", "new"), raw.chat_history.map { it.preview_name })
-        assertEquals(listOf("g"), raw.groups.map { it.group_name })
+        assertFalse(dir.list()!!.any { it.endsWith("default.json") })
+        val files = ChatFiles.listChatFiles(dir, "alice") + File(dir, ChatFiles.groupsFileName("alice"))
+        val raw = files.map { json.decodeFromString<UserChatHistory>(it.readText()) }
+        assertTrue(raw.all { it.user_name == "alice" })
+        assertEquals(setOf("old", "new"), raw.flatMap { it.chat_history }.map { it.preview_name }.toSet())
+        assertEquals(listOf("g"), raw.flatMap { it.groups }.map { it.group_name })
 
         // Explicit username wins over the content
         m.saveChatHistory("bob", loaded)
-        assertEquals("bob", json.decodeFromString<UserChatHistory>(File(dir, "chat_history_bob.json").readText()).user_name)
+        val bob = ChatFiles.listChatFiles(dir, "bob")
+        assertEquals(1, bob.size)
+        assertEquals("bob", json.decodeFromString<UserChatHistory>(bob.single().readText()).user_name)
     }
 
     // ── corrupt files ─────────────────────────────────────────────────────────
 
     @Test
-    fun `unreadable file is preserved before it can be overwritten`() {
-        val file = File(dir, "chat_history_u.json")
+    fun `unreadable file is preserved and left in place`() {
+        val file = File(dir, ChatFiles.chatFileName("u", "c1"))
         val garbage = "{\"user_name\":\"u\",\"chat_history\":[{\"chat_id\":"
         file.writeText(garbage)
         val m = manager()
 
         assertEquals(UserChatHistory("u", emptyList(), emptyList()), m.loadChatHistory("u"))
         m.loadChatHistory("u") // same content: no second copy
-        val copies = dir.listFiles()!!.filter { it.name.startsWith("chat_history_u.json.corrupt-") }
+        val copies = dir.listFiles()!!.filter { it.name.startsWith("${file.name}.corrupt-") }
         assertEquals(1, copies.size)
         assertEquals(garbage, copies.single().readText())
 
-        // An unchanged transform leaves the corrupt original in place
+        // Neither an unchanged transform nor a change to the history touches it (the sync
+        // engine reconciles it with the remote copy)
         m.updateChatHistory("u") { it }
-        assertEquals(garbage, file.readText())
-
-        // A real change replaces it, the preserved copy stays
         m.createNewChat("u", "fresh")
         assertEquals(listOf("fresh"), m.loadChatHistory("u").chat_history.map { it.preview_name })
+        assertEquals(garbage, file.readText())
         assertEquals(garbage, copies.single().readText())
     }
 
@@ -272,8 +275,8 @@ class StorageHardeningTest {
         assertNotNull(secondId)
         assertNotEquals("dup", secondId)
         val ids = m.loadChatHistory("u").chat_history.map { it.chat_id }
-        assertEquals(listOf("dup", secondId), ids)
-        val copy = m.loadChatHistory("u").chat_history.last()
+        assertEquals(setOf("dup", secondId), ids.toSet())
+        val copy = m.loadChatHistory("u").chat_history.first { it.chat_id == secondId }
         assertEquals("", copy.shareLink)
         assertEquals("imported", copy.preview_name)
     }

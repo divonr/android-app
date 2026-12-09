@@ -193,9 +193,10 @@ object MergeAssert {
         else chat.messageNodes.flatMapTo(HashSet()) { n -> n.variants.flatMap { v -> v.allMessages.map { it.text } } }
 
     /** History content without device view state, in a form comparable across merges. */
+    /** The content of [history]: no view state, chats by id (their order is derived when read, not stored). */
     fun contentView(history: UserChatHistory): Any = Triple(
         history.user_name,
-        history.chat_history.map { chat ->
+        history.chat_history.sortedBy { it.chat_id }.map { chat ->
             if (chat.messageNodes.isEmpty()) chat.copy(messages = chat.messages.map(ChatTreeRepair::stripMessage), currentVariantPath = emptyList())
             else chat.copy(
                 messages = emptyList(),

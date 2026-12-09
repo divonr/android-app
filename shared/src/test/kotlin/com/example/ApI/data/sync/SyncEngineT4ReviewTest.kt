@@ -1,5 +1,6 @@
 package com.example.ApI.data.sync
 
+import com.example.ApI.data.repository.ChatFiles
 import com.example.ApI.data.sync.SimAssert.assertConverged
 import com.example.ApI.data.sync.SimAssert.quiesce
 import com.example.ApI.data.sync.merge.FakeClock
@@ -114,16 +115,17 @@ class SyncEngineT4ReviewTest {
     @Test
     fun `a server restored from an older backup does not delete the devices' newer data`(): Unit = runBlocking {
         val (app, web) = pair()
-        web.newChatWith("old", "old-q", "old-a")
+        val c = web.newChatWith("old", "old-q", "old-a")
         web.sync(); app.pull()
-        val backup = server.blob("chat_history_acct.json", "acct")!!
+        val name = ChatFiles.chatFileName("acct", c)
+        val backup = server.blob(name, "acct")!!
 
-        app.newChatWith("new", "new-q", "new-a")
+        app.send(c, "new-q"); app.reply(c, "new-a")
         app.sync(); web.pull()
         assertHas(web, "new-q")
 
         // Operator restores sync_data.db from the backup
-        server.seed("chat_history_acct.json", backup.content, updatedAt = backup.updatedAt, user = "acct")
+        server.seed(name, backup.content, updatedAt = backup.updatedAt, user = "acct")
 
         web.pull()
         app.pull()
@@ -138,17 +140,18 @@ class SyncEngineT4ReviewTest {
     @Test
     fun `an upload that meets a server restored from a backup merges without a base`(): Unit = runBlocking {
         val (app, web) = pair()
-        web.newChatWith("old", "old-q", "old-a")
+        val c = web.newChatWith("old", "old-q", "old-a")
         web.sync(); app.pull()
-        val backup = server.blob("chat_history_acct.json", "acct")!!
-        app.newChatWith("new", "new-q", "new-a")
+        val name = ChatFiles.chatFileName("acct", c)
+        val backup = server.blob(name, "acct")!!
+        app.send(c, "new-q"); app.reply(c, "new-a")
         app.sync(); web.pull()
 
-        server.seed("chat_history_acct.json", backup.content, updatedAt = backup.updatedAt, user = "acct")
-        web.newChatWith("later", "later-q", "later-a")
+        server.seed(name, backup.content, updatedAt = backup.updatedAt, user = "acct")
+        web.send(c, "later-q"); web.reply(c, "later-a")
         web.flush()
 
-        val onServer = server.content("chat_history_acct.json", "acct")!!
+        val onServer = server.content(name, "acct")!!
         for (t in listOf("old-q", "new-q", "later-q")) assertTrue(t in onServer, "server copy lacks $t")
         app.pull()
         assertHas(app, "old-q", "new-q", "new-a", "later-q")
@@ -189,13 +192,14 @@ class SyncEngineT4ReviewTest {
         web.newChatWith("c", "q1", "a1")
         web.sync(); app.pull()
         val unreadable = """{"user_name":"acct","chat_history":"written by a client this version can't read"}"""
-        server.seed("chat_history_acct.json", unreadable, user = "acct")
+        val name = com.example.ApI.data.repository.ChatFiles.chatFileName("acct", app.chatByName("c").chat_id)
+        server.seed(name, unreadable, user = "acct")
 
-        val localBefore = app.chatFile().readText()
+        val localBefore = app.file(name).readText()
         app.pull()
 
-        assertEquals(unreadable, server.content("chat_history_acct.json", "acct"), "the remote copy was overwritten without being merged")
-        assertEquals(localBefore, app.chatFile().readText(), "the local copy was changed by a failed merge")
+        assertEquals(unreadable, server.content(name, "acct"), "the remote copy was overwritten without being merged")
+        assertEquals(localBefore, app.file(name).readText(), "the local copy was changed by a failed merge")
     }
 
     /**

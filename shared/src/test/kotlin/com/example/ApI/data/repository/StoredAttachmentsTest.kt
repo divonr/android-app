@@ -128,7 +128,8 @@ class StoredAttachmentsTest {
         repo.copies(chatId, messageId).forEach {
             assertEquals(listOf(stored.copy(file_OPENAI_id = "file-1"), notes.copy(sha256 = shaB, size = 3)), it.attachments)
         }
-        val json = File(dir, "llm_data/chat_history_$user.json").readText()
+        val json = ChatFiles.listChatFiles(File(dir, "llm_data"), user).joinToString("\n") { it.readText() }
+        assertTrue(json.isNotEmpty())
         assertFalse(json.contains("/srv/"), "the other machine's path must not be stored")
 
         // Other ids are added next to it; an id that is not set never clears one

@@ -45,8 +45,9 @@ class ChatStorageFormTest {
         messages = listOf(msg("l1", "user", "old"), msg("l2", "assistant", "older"))
     )
 
-    private fun chatsOnDisk(file: File): List<JsonObject> =
-        json.parseToJsonElement(file.readText()).jsonObject.getValue("chat_history").jsonArray.map { it.jsonObject }
+    /** The stored chats, from their chat files, ordered by chat id. */
+    private fun chatsOnDisk(): List<JsonObject> =
+        ChatFiles.listChatFiles(dir, "u").flatMap { f -> json.parseToJsonElement(f.readText()).jsonObject.getValue("chat_history").jsonArray.map { it.jsonObject } }
 
     @Test
     fun `a branching chat is stored once and read back whole`() {
@@ -54,7 +55,7 @@ class ChatStorageFormTest {
         val history = UserChatHistory("u", listOf(branchingChat(), legacyChat()))
         manager.saveChatHistory("u", history)
 
-        val (branching, legacy) = chatsOnDisk(manager.chatHistoryFile("u"))
+        val (branching, legacy) = chatsOnDisk()
         assertFalse("messages" in branching, "a branching chat's derived messages are not stored")
         assertEquals(2, (legacy.getValue("messages") as JsonArray).size, "a legacy chat keeps its only copy")
 
@@ -67,7 +68,7 @@ class ChatStorageFormTest {
         val edited = branchingChat().let { c -> c.copy(messages = c.messages.dropLast(1) + msg("x", "assistant", "flat-list only")) }
         manager.saveChatHistory("u", UserChatHistory("u", listOf(edited)))
 
-        assertTrue("messages" in chatsOnDisk(manager.chatHistoryFile("u")).single())
+        assertTrue("messages" in chatsOnDisk().single())
         assertEquals(edited, manager.loadChatHistory("u").chat_history.single())
     }
 
@@ -81,7 +82,7 @@ class ChatStorageFormTest {
         assertEquals(history, manager.loadChatHistory("u"))
 
         manager.updateChatHistory("u") { it.copy(chat_history = it.chat_history.map { c -> c.copy(preview_name = c.preview_name + "!") }) }
-        assertFalse("messages" in chatsOnDisk(file)[0])
+        assertFalse("messages" in chatsOnDisk()[0])
         assertEquals(branchingChat().messages, manager.loadChatHistory("u").chat_history[0].messages)
     }
 

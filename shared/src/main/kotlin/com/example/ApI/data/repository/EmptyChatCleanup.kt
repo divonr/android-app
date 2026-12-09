@@ -12,7 +12,7 @@ import java.util.Collections
  * DesktopRepository.
  *
  * Without a sync base every empty chat is local junk. An empty chat present in the chat
- * history's last synced base ([SyncEngine.baseContent]) may be another device's brand-new chat
+ * chat file's last synced base ([SyncEngine.baseContent]) may be another device's brand-new chat
  * (its user is about to type), and deleting it here would propagate as a deletion; such chats
  * are kept. This holds while signed out too: sign-out keeps the sync state, so a removal made
  * then would still be uploaded as a deletion on the next sign-in to the same account.
@@ -41,9 +41,8 @@ class EmptyChatCleanup(
         chatHistoryManager.updateChatHistory(username) { chatHistory ->
             removedCount = 0
             if (chatHistory.chat_history.none(::isEmpty)) return@updateChatHistory chatHistory
-            // A read of another file (no lock taken but the state's monitor): fine inside the transform
-            val synced = syncedChatIds(username)
-            val kept = chatHistory.chat_history.filter { chat -> !isEmpty(chat) || !removable(chat, synced) }
+            // Reads of sync bases (no lock taken but the state's monitor): fine inside the transform
+            val kept = chatHistory.chat_history.filter { chat -> !isEmpty(chat) || !removable(username, chat) }
             removedCount = chatHistory.chat_history.size - kept.size
             if (removedCount > 0) chatHistory.copy(chat_history = kept) else chatHistory
         }
@@ -52,16 +51,19 @@ class EmptyChatCleanup(
 
     private fun isEmpty(chat: Chat) = chat.messages.isEmpty() && chat.messageNodes.isEmpty()
 
-    private fun removable(chat: Chat, synced: Set<String>?): Boolean =
-        chat.chat_id in created || (synced != null && chat.chat_id !in synced)
+    private fun removable(username: String, chat: Chat): Boolean =
+        chat.chat_id in created || isSynced(username, chat.chat_id) == false
 
-    /** Chat ids in the synced base of [username]'s chat history (empty: no base; null: unreadable). */
-    private fun syncedChatIds(username: String): Set<String>? {
-        val base = syncEngine.baseContent(chatHistoryManager.chatHistoryFile(username).name) ?: return emptySet()
+    /**
+     * Whether chat [chatId] is in the synced base of its chat file (false: no base or not in it;
+     * null: the base is unreadable).
+     */
+    private fun isSynced(username: String, chatId: String): Boolean? {
+        val base = syncEngine.baseContent(chatHistoryManager.chatFile(username, chatId).name) ?: return false
         return try {
-            JsonConfig.prettyPrint.decodeFromString(UserChatHistory.serializer(), base).chat_history.mapTo(HashSet()) { it.chat_id }
+            JsonConfig.prettyPrint.decodeFromString(UserChatHistory.serializer(), base).chat_history.any { it.chat_id == chatId }
         } catch (e: Exception) {
-            AppLogger.w("[EmptyChatCleanup] Unreadable chat history base; keeping every empty chat")
+            AppLogger.w("[EmptyChatCleanup] Unreadable sync base of chat $chatId; keeping it")
             null
         }
     }

@@ -6,6 +6,7 @@ import com.example.ApI.data.model.Chat
 import com.example.ApI.data.model.Message
 import com.example.ApI.data.model.RemoteSyncSettings
 import com.example.ApI.data.model.UserChatHistory
+import com.example.ApI.data.repository.ChatFiles
 import com.example.ApI.data.repository.DataRepository
 import com.example.ApI.data.repository.DeleteMessageResult
 import com.example.ApI.data.repository.LocalStorageManager
@@ -105,7 +106,9 @@ class SimDevice(
     fun chatOrNull(chatId: String): Chat? = chats().firstOrNull { it.chat_id == chatId }
     fun chatByName(name: String): Chat = chats().first { it.preview_name == name }
     fun file(name: String) = File(dir, name)
-    fun chatFile() = file("chat_history_$user.json")
+    /** The stored files of this device's chat history (one per chat + the groups file). */
+    fun chatFiles(): List<File> =
+        ChatFiles.listChatFiles(dir, user) + listOfNotNull(file(ChatFiles.groupsFileName(user)).takeIf { it.exists() })
     fun texts(): Set<String> = MergeAssert.texts(history())
 
     // ── Operations (all through the real repository) ─────────────────────────
@@ -174,26 +177,40 @@ class SimDevice(
 
 object SimAssert {
 
-    /** Every device holds the same chat history (modulo view state) as the server, and valid trees. */
+    /**
+     * Every device holds the same chat history (modulo view state) as the server, file by file
+     * (each chat file and the groups file), and valid trees.
+     */
     fun assertConverged(devices: List<SimDevice>, context: String = "") {
         val user = devices.first().user
-        val filename = "chat_history_$user.json"
-        val serverCopy = devices.first().server.content(filename, user)
+        val server = devices.first().server
+        val serverHistory = StoredChatHistory.onServer(server, user)
+        val serverFiles = server.filenames(user).filter { ChatFiles.isChatHistoryFile(it) && !it.startsWith("chat_history_") }.toSet()
         for (d in devices) {
             assertEquals(user, d.user, "$context: ${d.name} is on another account")
-            val local = d.chatFile().takeIf { it.exists() }?.readText()
-            if (serverCopy == null) {
-                assertTrue(local == null || d.chats().isEmpty(), "$context: ${d.name} has chats the server lacks")
+            if (serverHistory == null) {
+                assertTrue(d.chats().isEmpty(), "$context: ${d.name} has chats the server lacks")
                 continue
             }
-            local ?: fail("$context: ${d.name} has no chat history")
             MergeAssert.assertValid(d.history())
+            val local = d.history().let { it.copy(chat_history = it.chat_history.sortedBy { c -> c.chat_id }) }
             assertTrue(
-                SyncFileMerger.sameContent(filename, local, serverCopy, SimDevice.json),
-                "$context: ${d.name} chat history differs from the server's\n--- ${d.name}: ${MergeAssert.contentView(d.history())}\n--- server: ${
-                    MergeAssert.contentView(SimDevice.json.decodeFromString(UserChatHistory.serializer(), serverCopy))
+                SyncFileMerger.sameContent("chat_history_$user.json", StoredChatHistory.text(local), StoredChatHistory.text(serverHistory), SimDevice.json),
+                "$context: ${d.name} chat history differs from the server's\n--- ${d.name}: ${MergeAssert.contentView(local)}\n--- server: ${
+                    MergeAssert.contentView(serverHistory)
                 }"
             )
+            for (f in d.chatFiles()) {
+                val remote = server.content(f.name, user)
+                if (remote == null) {
+                    // Never uploaded: only a chat file holding no chat (a chat deleted before it synced)
+                    assertTrue(StoredChatHistory.assemble(user, mapOf(f.name to f.readText()))?.chat_history.isNullOrEmpty(),
+                        "$context: ${d.name} has ${f.name}, which the server lacks")
+                    continue
+                }
+                assertTrue(SyncFileMerger.sameContent(f.name, f.readText(), remote, SimDevice.json), "$context: ${d.name} ${f.name} differs from the server's")
+            }
+            for (name in serverFiles) assertTrue(d.file(name).exists(), "$context: ${d.name} lacks $name")
             val settings = d.file("app_settings.json").readText()
             d.server.content("app_settings.json", user)?.let { remote ->
                 assertTrue(

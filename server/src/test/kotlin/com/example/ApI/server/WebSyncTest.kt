@@ -70,10 +70,9 @@ class WebSyncTest {
     private fun llmDataDir(storage: ServerPlatformStorage, user: String) = File(storage.baseDir, "users/$user/files/llm_data")
 
     private fun localHistory(storage: ServerPlatformStorage, user: String): UserChatHistory? =
-        File(llmDataDir(storage, user), "chat_history_$user.json").takeIf { it.exists() }
-            ?.let { com.example.ApI.data.repository.ChatStorageForm.expand(JsonConfig.prettyPrint.decodeFromString<UserChatHistory>(it.readText())) }
+        StoredHistoryFiles.inDir(llmDataDir(storage, user), user)
 
-    /** A chat history file of [user] with one chat [title] holding a question and an answer. */
+    /** The chat file of [user]'s chat [title] (id `chat-<title>`), holding a question and an answer. */
     private fun historyJson(user: String, title: String, chatId: String = "chat-$title"): String {
         val dir = File(System.getProperty("java.io.tmpdir"), "web-sync-seed-${System.nanoTime()}")
         val repo = DataRepository(ServerPlatformStorage(baseDir = dir))
@@ -83,11 +82,10 @@ class WebSyncTest {
         }
         repo.addUserMessageAsNewNode(user, chatId, Message(role = "user", text = "Q of $title"))
         repo.addResponseToCurrentVariant(user, chatId, Message(role = "assistant", text = "A of $title"))
-        return File(dir, "files/llm_data/chat_history_$user.json").readText()
+        return File(dir, "files/llm_data/" + com.example.ApI.data.repository.ChatFiles.chatFileName(user, chatId)).readText()
     }
 
-    private fun serverHistory(user: String): UserChatHistory? =
-        fake.content(user, "chat_history_$user.json")?.let { com.example.ApI.data.repository.ChatStorageForm.expand(JsonConfig.prettyPrint.decodeFromString<UserChatHistory>(it)) }
+    private fun serverHistory(user: String): UserChatHistory? = StoredHistoryFiles.onFake(fake, user)
 
     private suspend fun HttpClient.chatTitles(): List<String> {
         val r = get("/api/chats")
@@ -154,7 +152,7 @@ class WebSyncTest {
         }
         assertEquals(HttpStatusCode.OK, send.status)
 
-        val uploaded = fake.awaitContent(u, "chat_history_$u.json") { it.contains("Web reply") }
+        val uploaded = StoredHistoryFiles.awaitFakeText(fake, u) { it.contains("Web reply") }
         assertNotNull(uploaded, "the chat and its reply reach the sync server; server has ${fake.filenames(u)}")
         val chat = serverHistory(u)!!.chat_history.single()
         assertEquals("My first chat", chat.preview_name)
@@ -166,7 +164,7 @@ class WebSyncTest {
     fun `a returning account sees its chats and settings as soon as the login callback returns`() = testApplication {
         val email = "returning@example.com"
         val u = username(email)
-        fake.seed(u, "chat_history_$u.json", historyJson(u, "From the phone"))
+        fake.seed(u, com.example.ApI.data.repository.ChatFiles.chatFileName(u, "chat-From the phone"), historyJson(u, "From the phone"))
         // The account's settings, written by a phone whose local user name differs
         val phoneSettings = AppSettings(
             current_user = "phone_local_name", selected_provider = "anthropic", selected_model = "claude-x",
@@ -208,10 +206,10 @@ class WebSyncTest {
             assertEquals(HttpStatusCode.Created, r.status)
         }
 
-        assertNotNull(fake.awaitContent(ua, "chat_history_$ua.json") { it.contains("Alice chat") })
-        assertNotNull(fake.awaitContent(ub, "chat_history_$ub.json") { it.contains("Bob chat") })
-        assertFalse(fake.content(ua, "chat_history_$ua.json")!!.contains("Bob chat"))
-        assertFalse(fake.content(ub, "chat_history_$ub.json")!!.contains("Alice chat"))
+        assertNotNull(StoredHistoryFiles.awaitFakeText(fake, ua) { it.contains("Alice chat") })
+        assertNotNull(StoredHistoryFiles.awaitFakeText(fake, ub) { it.contains("Bob chat") })
+        assertFalse(StoredHistoryFiles.fakeText(fake, ua).contains("Bob chat"))
+        assertFalse(StoredHistoryFiles.fakeText(fake, ub).contains("Alice chat"))
         assertTrue(fake.filenames(ua).none { it.contains(ub) } && fake.filenames(ub).none { it.contains(ua) })
         assertEquals(listOf("Alice chat"), a.chatTitles())
         assertEquals(listOf("Bob chat"), b.chatTitles())
@@ -229,7 +227,7 @@ class WebSyncTest {
         val before = c.syncStatus()["lastChangeTick"]!!.jsonPrimitive.long
 
         // Another device adds a chat
-        fake.seed(u, "chat_history_$u.json", historyJson(u, "Added elsewhere"))
+        fake.seed(u, com.example.ApI.data.repository.ChatFiles.chatFileName(u, "chat-Added elsewhere"), historyJson(u, "Added elsewhere"))
         assertEquals(HttpStatusCode.OK, c.post("/api/sync/pull").status)
         awaitTrue(what = "lastChangeTick to change") { c.syncStatus()["lastChangeTick"]!!.jsonPrimitive.long != before }
         assertEquals(listOf("Added elsewhere"), c.chatTitles())
@@ -260,7 +258,7 @@ class WebSyncTest {
         awaitTrue(what = "needsReauth") { c.syncStatus()["needsReauth"]!!.jsonPrimitive.boolean }
 
         // Re-login mints a new token, clears the flag and syncs again right away
-        fake.seed(u, "chat_history_$u.json", historyJson(u, "After reauth"))
+        fake.seed(u, com.example.ApI.data.repository.ChatFiles.chatFileName(u, "chat-After reauth"), historyJson(u, "After reauth"))
         val c2 = googleLogin(email)
         assertEquals(false, c2.syncStatus()["needsReauth"]!!.jsonPrimitive.boolean)
         assertEquals(listOf("After reauth"), c2.chatTitles())
@@ -273,7 +271,7 @@ class WebSyncTest {
         val storage = tempStorage()
         val users = listOf("rehydrated_one", "rehydrated_two")
         for (u in users) {
-            fake.seed(u, "chat_history_$u.json", historyJson(u, "Server chat of $u"))
+            fake.seed(u, com.example.ApI.data.repository.ChatFiles.chatFileName(u, "chat-Server chat of $u"), historyJson(u, "Server chat of $u"))
             val repo = DataRepository(ServerPlatformStorage(File(storage.baseDir, "users/$u")))
             // current_user left at "default": the registry pins it to the dir's user
             repo.saveAppSettings(

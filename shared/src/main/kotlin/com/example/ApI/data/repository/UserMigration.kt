@@ -59,7 +59,7 @@ sealed class MigrationResult {
  * [MigrationResult.NoOp].
  *
  * Per-user file prefixes handled:
- * `chat_history_`, `api_keys_`, `custom_providers_`, `full_custom_providers_`,
+ * `chat_history_`, `chat_groups_`, `api_keys_`, `custom_providers_`, `full_custom_providers_`,
  * `github_auth_`, `google_workspace_auth_`
  *
  * Map entries re-keyed in [AppSettings]: `githubConnections`,
@@ -74,6 +74,7 @@ object UserMigration {
 
     private val FILE_PREFIXES = listOf(
         "chat_history_",
+        "chat_groups_",
         "api_keys_",
         "custom_providers_",
         "full_custom_providers_",
@@ -148,7 +149,7 @@ object UserMigration {
                             AppLogger.w("[$TAG] ${dst.name} already exists; leaving ${src.name} in place")
                             false
                         }
-                        else -> moveFile(src, dst, json, if (prefix == "chat_history_") newUsername else null)
+                        else -> moveFile(src, dst, json, if (prefix.startsWith("chat_")) newUsername else null)
                     }
                 }
             } ?: continue
@@ -157,6 +158,24 @@ object UserMigration {
                 AppLogger.d("[$TAG] Moved ${src.name} → ${dst.name}")
             } else {
                 skippedFiles.add(src.name)
+            }
+        }
+
+        // ── The chat files (one per chat: chat_<id>.<user>.json, see ChatFiles) ─
+        // All under the history's one lock (ChatFiles.lockAlias)
+        FileLocks.withLock(File(internalDir, ChatFiles.legacyFileName(old))) {
+            FileLocks.withLock(File(internalDir, ChatFiles.legacyFileName(newUsername))) {
+                for (src in ChatFiles.listChatFiles(internalDir, old)) {
+                    val dst = File(internalDir, src.name.removeSuffix(".$old.json") + ".$newUsername.json")
+                    when {
+                        dst.exists() -> {
+                            AppLogger.w("[$TAG] ${dst.name} already exists; leaving ${src.name} in place")
+                            skippedFiles.add(src.name)
+                        }
+                        moveFile(src, dst, json, newUsername) -> renamedFiles.add(src.name)
+                        else -> skippedFiles.add(src.name)
+                    }
+                }
             }
         }
 
