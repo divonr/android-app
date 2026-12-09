@@ -16,6 +16,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -78,6 +79,7 @@ fun ChatHistoryScreen(
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
     val searchFocusRequester = remember { FocusRequester() }
+    val isPullRefreshing by viewModel.isPullRefreshing.collectAsState()
     
     // Handle back button press to exit search mode
     BackHandler(enabled = uiState.searchMode) {
@@ -260,7 +262,10 @@ fun ChatHistoryScreen(
         },
         containerColor = Background
     ) { paddingValues ->
-        Box(
+        // Pulling the list down from its top syncs with the other devices now
+        PullToRefreshBox(
+            isRefreshing = isPullRefreshing,
+            onRefresh = { viewModel.refreshFromRemote() },
             modifier = Modifier
                 .fillMaxSize()
                 .padding(paddingValues)

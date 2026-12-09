@@ -604,14 +604,12 @@ class ChatViewModel(
                 settings.selected_model
             }
             
-                         // Load existing chat history
-            var chatHistory = repository.loadChatHistory(settings.current_user)
-
-            // Clean up empty chats
-            repository.cleanupEmptyChats(settings.current_user)
-
-            // Reload chat history after cleanup
-            chatHistory = repository.loadChatHistory(settings.current_user)
+            // Clean up empty chats, then load the chat history once, off the main thread: a large
+            // history takes long enough to parse that doing it here froze the app (ANR)
+            val chatHistory = withContext(Dispatchers.IO) {
+                repository.cleanupEmptyChats(settings.current_user)
+                repository.loadChatHistory(settings.current_user)
+            }
 
             val currentChat = if (chatHistory.chat_history.isNotEmpty()) {
                 chatHistory.chat_history.last() // Load the most recent chat
@@ -835,10 +833,11 @@ class ChatViewModel(
             // to run (a picker's result arriving as the app starts over), that chat is in use
             if (_currentScreen.value is Screen.Chat) return@launch
             val currentUser = _appSettings.value.current_user
-            repository.cleanupEmptyChats(currentUser)
-
-            // Reload chat history after cleanup
-            val updatedHistory = repository.loadChatHistory(currentUser)
+            // Off the main thread: a large history is slow to parse
+            val updatedHistory = withContext(Dispatchers.IO) {
+                repository.cleanupEmptyChats(currentUser)
+                repository.loadChatHistory(currentUser)
+            }
             _uiState.value = _uiState.value.copy(
                 chatHistory = updatedHistory.chat_history,
                 groups = updatedHistory.groups
@@ -1381,6 +1380,32 @@ class ChatViewModel(
         repository.pullNow()
         foregroundSyncTicker.start()
         cloudRunManager.onForeground()
+    }
+
+    private val _isPullRefreshing = MutableStateFlow(false)
+    /** True while a sync started by pulling down the chat list is running. */
+    val isPullRefreshing: StateFlow<Boolean> = _isPullRefreshing.asStateFlow()
+
+    /** Pull-to-refresh on the chat list: sync now and keep the indicator up until it ends. */
+    fun refreshFromRemote() {
+        if (_isPullRefreshing.value) return
+        if (!_appSettings.value.remoteSync.enabled) {
+            showSnackbar("הסנכרון המרוחק כבוי")
+            return
+        }
+        _isPullRefreshing.value = true
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { repository.syncEngine.pull() }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("ChatViewModel", "Pull-to-refresh sync failed", e)
+                showSnackbar("הסנכרון נכשל")
+            } finally {
+                _isPullRefreshing.value = false
+            }
+        }
     }
 
     /** Called on Activity onPause: stop the periodic foreground pull. */
