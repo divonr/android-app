@@ -347,8 +347,10 @@ class ChatViewModel(
      */
     fun bindToStreamingService() {
         if (!serviceBound) {
+            // Through the application context: a binding made through the activity is removed by
+            // the system when the activity is destroyed, before this ViewModel is cleared
             val intent = Intent(context, StreamingService::class.java)
-            context.bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
+            context.applicationContext.bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
         }
     }
 
@@ -357,7 +359,12 @@ class ChatViewModel(
      */
     fun unbindFromStreamingService() {
         if (serviceBound) {
-            context.unbindService(serviceConnection)
+            try {
+                context.applicationContext.unbindService(serviceConnection)
+            } catch (e: IllegalArgumentException) {
+                // Already unbound by the system ("Service not registered"): nothing to undo
+                Log.w("ChatViewModel", "Streaming service was no longer bound", e)
+            }
             serviceBound = false
             streamingService = null
         }
