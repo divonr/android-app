@@ -71,7 +71,7 @@ class WebSyncTest {
 
     private fun localHistory(storage: ServerPlatformStorage, user: String): UserChatHistory? =
         File(llmDataDir(storage, user), "chat_history_$user.json").takeIf { it.exists() }
-            ?.let { JsonConfig.prettyPrint.decodeFromString<UserChatHistory>(it.readText()) }
+            ?.let { com.example.ApI.data.repository.ChatStorageForm.expand(JsonConfig.prettyPrint.decodeFromString<UserChatHistory>(it.readText())) }
 
     /** A chat history file of [user] with one chat [title] holding a question and an answer. */
     private fun historyJson(user: String, title: String, chatId: String = "chat-$title"): String {
@@ -87,7 +87,7 @@ class WebSyncTest {
     }
 
     private fun serverHistory(user: String): UserChatHistory? =
-        fake.content(user, "chat_history_$user.json")?.let { JsonConfig.prettyPrint.decodeFromString<UserChatHistory>(it) }
+        fake.content(user, "chat_history_$user.json")?.let { com.example.ApI.data.repository.ChatStorageForm.expand(JsonConfig.prettyPrint.decodeFromString<UserChatHistory>(it)) }
 
     private suspend fun HttpClient.chatTitles(): List<String> {
         val r = get("/api/chats")

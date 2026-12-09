@@ -104,10 +104,10 @@ class CloudRunsSyncTest {
 
     private fun serverCopy(storage: ServerPlatformStorage, user: String): UserChatHistory? =
         File(storage.baseDir, "users/$user/files/llm_data/chat_history_$user.json").takeIf { it.exists() }
-            ?.let { JsonConfig.prettyPrint.decodeFromString<UserChatHistory>(it.readText()) }
+            ?.let { com.example.ApI.data.repository.ChatStorageForm.expand(JsonConfig.prettyPrint.decodeFromString<UserChatHistory>(it.readText())) }
 
     private fun syncServerCopy(user: String): UserChatHistory? =
-        fake.content(user, "chat_history_$user.json")?.let { JsonConfig.prettyPrint.decodeFromString<UserChatHistory>(it) }
+        fake.content(user, "chat_history_$user.json")?.let { com.example.ApI.data.repository.ChatStorageForm.expand(JsonConfig.prettyPrint.decodeFromString<UserChatHistory>(it)) }
 
     private fun LiveClient.runStatus(runId: String): String? = sse("/api/runs/stream").use { stream ->
         stream.expect("snapshot")["runs"]!!.jsonArray.map { it.jsonObject }

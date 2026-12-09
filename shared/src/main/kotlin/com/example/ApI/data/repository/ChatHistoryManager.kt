@@ -66,7 +66,7 @@ class ChatHistoryManager(
                 bytes = file.readBytes()
                 val content = String(bytes, Charsets.UTF_8)
                 if (content.isBlank()) return ReadResult(empty)
-                return ReadResult(json.decodeFromString<UserChatHistory>(content).copy(user_name = username))
+                return ReadResult(ChatStorageForm.expand(json.decodeFromString<UserChatHistory>(content)).copy(user_name = username))
             } catch (e: Exception) {
                 lastError = e
             }
@@ -118,7 +118,7 @@ class ChatHistoryManager(
         checkNotInTransform(file, username)
         val notify = try {
             FileLocks.withLock(file) {
-                AtomicFiles.write(file, json.encodeToString(chatHistory.copy(user_name = username)))
+                AtomicFiles.write(file, json.encodeToString(ChatStorageForm.compact(chatHistory.copy(user_name = username))))
                 !SyncHolds.isHeld(file)
             }
         } catch (e: IOException) {
@@ -188,7 +188,7 @@ class ChatHistoryManager(
                     AppLogger.e("[$TAG] Not saving a change to the unreadable chat history of $username (sync hold unavailable)", IOException(file.path))
                 } else {
                     try {
-                        AtomicFiles.write(file, json.encodeToString(updated.copy(user_name = username)))
+                        AtomicFiles.write(file, json.encodeToString(ChatStorageForm.compact(updated.copy(user_name = username))))
                         notify = !SyncHolds.isHeld(file)
                     } catch (e: IOException) {
                         AppLogger.e("[$TAG] Failed to save chat history of $username", e)
@@ -363,7 +363,7 @@ class ChatHistoryManager(
     fun importChatHistoryJson(raw: ByteArray, targetUsername: String) {
         try {
             val text = raw.toString(Charsets.UTF_8)
-            val imported = json.decodeFromString<UserChatHistory>(text)
+            val imported = ChatStorageForm.expand(json.decodeFromString<UserChatHistory>(text))
             // Sanitize: drop attachments info (local and remote) for every message
             val sanitizedChats = imported.chat_history.map { chat ->
                 val sanitizedMessages = chat.messages.map { msg ->
@@ -408,11 +408,11 @@ class ChatHistoryManager(
         return try {
             // Try parsing as a single Chat first
             val chat = try {
-                json.decodeFromString<Chat>(jsonContent)
+                ChatStorageForm.expand(json.decodeFromString<Chat>(jsonContent))
             } catch (e: Exception) {
                 // If not a single chat, try as UserChatHistory and take first chat
                 val history = json.decodeFromString<UserChatHistory>(jsonContent)
-                history.chat_history.firstOrNull() ?: return null
+                history.chat_history.firstOrNull()?.let(ChatStorageForm::expand) ?: return null
             }
 
             // Sanitize: remove attachments

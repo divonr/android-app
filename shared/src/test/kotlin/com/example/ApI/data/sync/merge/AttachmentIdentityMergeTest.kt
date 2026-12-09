@@ -1,5 +1,6 @@
 package com.example.ApI.data.sync.merge
 
+import com.example.ApI.data.repository.ChatStorageForm
 import com.example.ApI.data.model.Attachment
 import com.example.ApI.data.model.Chat
 import com.example.ApI.data.model.ChatGroup
@@ -67,7 +68,8 @@ class AttachmentIdentityMergeTest {
         UserChatHistory(user_name = "u", chat_history = chats.toList(), groups = groups)
 
     private fun enc(h: UserChatHistory): String = json.encodeToString(h)
-    private fun dec(text: String): UserChatHistory = json.decodeFromString(text)
+    // As the app reads a stored history: messages rebuilt from the tree
+    private fun dec(text: String): UserChatHistory = ChatStorageForm.expand(json.decodeFromString<UserChatHistory>(text))
 
     /** What a client that does not know the fields writes back: the same JSON without them. */
     private fun asOldClientWrites(text: String): String {

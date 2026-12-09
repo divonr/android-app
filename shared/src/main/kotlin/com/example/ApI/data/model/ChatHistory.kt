@@ -15,7 +15,9 @@ data class UserChatHistory(
 data class Chat(
     val chat_id: String,
     val preview_name: String,
-    val messages: List<Message>,  // Current path messages (for backward compatibility and display)
+    // Messages along the current path. Derived from messageNodes in a branching chat, so not
+    // stored for one (see ChatStorageForm); the only copy in a legacy chat
+    val messages: List<Message> = emptyList(),
     val systemPrompt: String = "",
     val group: String? = null,
     // New branching structure
