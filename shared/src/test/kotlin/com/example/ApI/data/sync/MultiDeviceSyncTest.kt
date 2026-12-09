@@ -1,5 +1,6 @@
 package com.example.ApI.data.sync
 
+import com.example.ApI.data.repository.ChatFiles
 import com.example.ApI.data.model.AppSettings
 import com.example.ApI.data.model.Chat
 import com.example.ApI.data.model.MessageNode
@@ -61,8 +62,11 @@ class MultiDeviceSyncTest {
         return app to web
     }
 
-    private fun serverHistory(user: String = "acct"): UserChatHistory =
-        SimDevice.json.decodeFromString(UserChatHistory.serializer(), server.content("chat_history_$user.json", user)!!)
+    private fun serverHistory(user: String = "acct"): UserChatHistory = StoredChatHistory.onServer(server, user)!!
+
+    /** Every chat file (and the groups file) of [user]'s account on the server, as one text. */
+    private fun serverText(user: String): String =
+        server.filenames(user).filter { ChatFiles.isChatHistoryFile(it) }.sorted().joinToString("\n") { server.content(it, user)!! }
 
     private fun serverSettings(user: String = "acct"): AppSettings =
         SimDevice.json.decodeFromString(AppSettings.serializer(), server.content("app_settings.json", user)!!)
@@ -100,11 +104,13 @@ class MultiDeviceSyncTest {
 
         assertEquals("acct", app.user)
         assertFalse(app.file("chat_history_default.json").exists(), "default chats were moved into the account")
+        assertTrue(ChatFiles.listChatFiles(app.dir, "default").isEmpty(), "default chats were moved into the account")
         for (d in listOf(app, web)) {
             assertHas(d, "w-q1", "w-a1", "a-q1", "a-a1", "a-q2")
             assertEquals(setOf("web chat", "app chat 1", "app chat 2"), d.chats().map { it.preview_name }.toSet())
         }
-        assertEquals("acct", SimDevice.json.decodeFromString(UserChatHistory.serializer(), app.chatFile().readText()).user_name)
+        assertTrue(app.chatFiles().isNotEmpty())
+        for (f in app.chatFiles()) assertEquals("acct", SimDevice.json.decodeFromString(UserChatHistory.serializer(), f.readText()).user_name, f.name)
         // The account's settings win over the freshly signed-in device's; device-local keys stay
         assertEquals(0.3, app.settings().temperature)
         assertEquals("web-model", app.settings().selected_model)
@@ -281,7 +287,7 @@ class MultiDeviceSyncTest {
             if (i == 5) web.rename(shared, "renamed on web")
             web.sync()
         }
-        assertFalse(server.content("chat_history_acct.json", "acct")!!.contains("app-off-q0"), "app was offline")
+        assertFalse(serverText("acct").contains("app-off-q0"), "app was offline")
 
         app.sync()
         web.sync()
@@ -415,7 +421,7 @@ class MultiDeviceSyncTest {
         app.sync()  // sync is off: nothing happens
         web.send(d, "web meanwhile")
         web.sync()
-        assertFalse(server.content("chat_history_acct.json", "acct")!!.contains("edited while signed out"))
+        assertFalse(serverText("acct").contains("edited while signed out"))
 
         app.signIn("acct")
         app.pull()
@@ -459,8 +465,8 @@ class MultiDeviceSyncTest {
         app.signIn("bob")
         assertEquals("bob", app.engine.syncStateAccount(), "an account switch resets the state")
         app.pull()
-        assertNull(server.content("chat_history_alice.json", "bob"), "nothing of alice reaches bob's account")
-        assertFalse(server.content("chat_history_bob.json", "bob")?.contains("qa") ?: false)
+        assertTrue(server.filenames("bob").none { it.endsWith(".alice.json") || it.endsWith("_alice.json") }, "nothing of alice reaches bob's account")
+        assertFalse(serverText("bob").contains("qa"))
     }
 
     @Test
@@ -485,10 +491,10 @@ class MultiDeviceSyncTest {
         app.pull()
         assertEquals("bob", app.user)
         assertEquals(setOf("bob chat"), app.chats().map { it.preview_name }.toSet())
-        assertTrue(app.file("chat_history_alice.json").exists(), "alice's data stays local")
+        assertTrue(ChatFiles.listChatFiles(app.dir, "alice").isNotEmpty(), "alice's data stays local")
         webB.sync()
         for (text in listOf("alice-q", "alice-app-q")) {
-            assertFalse(server.content("chat_history_bob.json", "bob")!!.contains(text), "alice's chat leaked into bob's account")
+            assertFalse(serverText("bob").contains(text), "alice's chat leaked into bob's account")
             assertFalse(text in webB.texts())
         }
         // Account-global settings: bob's copy is adopted, not merged with alice's
@@ -503,7 +509,7 @@ class MultiDeviceSyncTest {
         assertEquals("alice", app.user)
         assertHas(app, "alice-q", "alice-app-q")
         assertFalse("bob-q" in app.texts())
-        assertFalse(server.content("chat_history_alice.json", "alice")!!.contains("bob-q"))
+        assertFalse(serverText("alice").contains("bob-q"))
         assertEquals("alice-model", app.settings().selected_model)
     }
 
@@ -520,7 +526,7 @@ class MultiDeviceSyncTest {
         val fired = AtomicBoolean(false)
         server.beforeGet = { _, name ->
             // While the app's engine waits for the GET, the app saves a message
-            if (name.startsWith("chat_history") && fired.compareAndSet(false, true)) app.send(c, "app-q2-during-pull")
+            if (ChatFiles.isChatFile(name, "acct") && fired.compareAndSet(false, true)) app.send(c, "app-q2-during-pull")
         }
         app.pull()
         server.beforeGet = null

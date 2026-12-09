@@ -7,6 +7,8 @@ import com.example.ApI.data.model.FullCustomProviderConfig
 import com.example.ApI.data.model.GitHubConnection
 import com.example.ApI.data.model.GoogleWorkspaceConnection
 import com.example.ApI.data.model.UserChatHistory
+import com.example.ApI.data.repository.ChatFiles
+import com.example.ApI.data.repository.ChatStorageForm
 import com.example.ApI.util.AppLogger
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.builtins.ListSerializer
@@ -60,7 +62,8 @@ object SyncFileMerger {
     val ATOMIC_POLICY = JsonMergePolicy(atomicPaths = setOf(""))
 
     private fun kindOf(filename: String): FileKind = when {
-        filename.startsWith("chat_history_") && filename.endsWith(".json") -> FileKind.ChatHistory
+        // The chat files, the groups file and the legacy single file: all chat histories (ChatFiles)
+        ChatFiles.isChatHistoryFile(filename) -> FileKind.ChatHistory
         filename == "app_settings.json" -> FileKind.Typed(AppSettings.serializer(), APP_SETTINGS_POLICY)
         filename.startsWith("api_keys_") ->
             FileKind.Typed(ListSerializer(ApiKey.serializer()), KEYED_LIST_POLICY, fillIds = true, keepIfDropped = setOf("projectId"))
@@ -178,7 +181,9 @@ object SyncFileMerger {
 
     private fun mergeChatHistory(base: String?, local: String, remote: String, json: Json): String {
         fun decode(text: String?): UserChatHistory? = try {
-            parseElement(json, text)?.let { json.decodeFromJsonElement(UserChatHistory.serializer(), fillChatHistoryIds(it)) }
+            parseElement(json, text)?.let {
+                ChatStorageForm.expand(json.decodeFromJsonElement(UserChatHistory.serializer(), fillChatHistoryIds(it)))
+            }
         } catch (e: Exception) {
             null
         }
@@ -186,7 +191,7 @@ object SyncFileMerger {
         val r = decode(remote) ?: return local
         val b = decode(base)
         val merged = ChatHistoryMerger.merge(b, l, r)
-        return json.encodeToString(UserChatHistory.serializer(), merged)
+        return json.encodeToString(UserChatHistory.serializer(), ChatStorageForm.compact(merged))
     }
 
     private fun <T> mergeTyped(

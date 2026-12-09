@@ -103,11 +103,9 @@ class CloudRunsSyncTest {
     )
 
     private fun serverCopy(storage: ServerPlatformStorage, user: String): UserChatHistory? =
-        File(storage.baseDir, "users/$user/files/llm_data/chat_history_$user.json").takeIf { it.exists() }
-            ?.let { JsonConfig.prettyPrint.decodeFromString<UserChatHistory>(it.readText()) }
+        StoredHistoryFiles.inDir(File(storage.baseDir, "users/$user/files/llm_data"), user)
 
-    private fun syncServerCopy(user: String): UserChatHistory? =
-        fake.content(user, "chat_history_$user.json")?.let { JsonConfig.prettyPrint.decodeFromString<UserChatHistory>(it) }
+    private fun syncServerCopy(user: String): UserChatHistory? = StoredHistoryFiles.onFake(fake, user)
 
     private fun LiveClient.runStatus(runId: String): String? = sse("/api/runs/stream").use { stream ->
         stream.expect("snapshot")["runs"]!!.jsonArray.map { it.jsonObject }
@@ -221,7 +219,7 @@ class CloudRunsSyncTest {
             assertEquals(listOf("What is up?", "Cloud reply"), onServer.messages.map { it.text })
             assertEquals(path.single().id, onServer.messages.first().id)
             // `complete` came after the upload flush: the sync server already has the reply
-            assertTrue(fake.content(phone.user, "chat_history_${phone.user}.json")!!.contains("Cloud reply"))
+            assertTrue(StoredHistoryFiles.fakeText(fake, phone.user).contains("Cloud reply"))
 
             // Now the phone's own upload of the same chat arrives and merges with the server's copy
             runBlocking { phone.sync() }
@@ -323,7 +321,7 @@ class CloudRunsSyncTest {
             assertEquals(200, send.status, send.body)
             // The response ended with `complete`, which is emitted after the upload flush
             assertTrue(send.body.contains("event: complete"), send.body)
-            assertTrue(fake.content(phone.user, "chat_history_${phone.user}.json")!!.contains("Web reply"))
+            assertTrue(StoredHistoryFiles.fakeText(fake, phone.user).contains("Web reply"))
 
             runBlocking { phone.sync() }
             assertEquals(listOf("From the web", "Web reply"), phone.chat(chatId).messages.map { it.text })

@@ -60,7 +60,7 @@ class AttachmentStoreRunsTest {
         fun path(): List<Message> = chat().messages
 
         /** The chat history exactly as it is stored (and synced). */
-        fun storedJson(): String = File(userDir, "files/llm_data/chat_history_$TEST_USERNAME.json").readText()
+        fun storedJson(): String = StoredHistoryFiles.text(File(userDir, "files/llm_data"), TEST_USERNAME).also { check(it.isNotEmpty()) }
 
         /** No path of this server appears anywhere in the synced chat history. */
         fun assertNoServerPath() {

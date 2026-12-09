@@ -1,5 +1,6 @@
 package com.example.ApI.data.sync.merge
 
+import com.example.ApI.data.repository.ChatStorageForm
 import com.example.ApI.data.model.ApiKey
 import com.example.ApI.data.model.AppSettings
 import com.example.ApI.data.model.Chat
@@ -210,14 +211,14 @@ class SyncFileMergerTest {
             {"role":"user","text":"q"},{"role":"assistant","text":"a"},{"role":"user","text":"q2"}]}]}"""
         val out = SyncFileMerger.mergeFile("chat_history_u.json", base, base, remote, json)
         assertEquals(out, SyncFileMerger.mergeFile("chat_history_u.json", base, base, remote, json))
-        val chat = json.decodeFromString<UserChatHistory>(out).chat_history.single()
+        val chat = ChatStorageForm.expand(json.decodeFromString<UserChatHistory>(out)).chat_history.single()
         assertEquals(listOf("q", "a", "q2"), chat.messages.map { it.text })
         // divergent legacy sides: common prefix shares node ids (one root, one fork node)
         val local = """{"user_name":"u","chat_history":[{"chat_id":"c","preview_name":"c","messages":[
             {"role":"user","text":"q"},{"role":"assistant","text":"a"},{"role":"user","text":"other"}]}]}"""
-        val forked = json.decodeFromString<UserChatHistory>(
+        val forked = ChatStorageForm.expand(json.decodeFromString<UserChatHistory>(
             SyncFileMerger.mergeFile("chat_history_u.json", base, local, remote, json)
-        ).chat_history.single()
+        )).chat_history.single()
         assertEquals(2, forked.messageNodes.size)
         MergeAssert.assertValidChat(forked)
     }

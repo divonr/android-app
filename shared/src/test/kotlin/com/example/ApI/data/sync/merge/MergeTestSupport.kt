@@ -1,5 +1,6 @@
 package com.example.ApI.data.sync.merge
 
+import com.example.ApI.data.repository.ChatStorageForm
 import com.example.ApI.data.model.Chat
 import com.example.ApI.data.model.ChatGroup
 import com.example.ApI.data.model.Message
@@ -180,7 +181,8 @@ object MergeAssert {
             node = v.childNodeId?.let { byId[it] }
         }
         assertTrue(node == null, "$ctx: path does not reach a leaf")
-        assertEquals(walked, chat.messages, "$ctx: messages != path walk")
+        // A stored chat may carry no messages (rebuilt from the tree when read): check them as read
+        assertEquals(walked, ChatStorageForm.expand(chat).messages, "$ctx: messages != path walk")
     }
 
     /** All message texts in a history (tree nodes or legacy `messages`). */
@@ -191,9 +193,10 @@ object MergeAssert {
         else chat.messageNodes.flatMapTo(HashSet()) { n -> n.variants.flatMap { v -> v.allMessages.map { it.text } } }
 
     /** History content without device view state, in a form comparable across merges. */
+    /** The content of [history]: no view state, chats by id (their order is derived when read, not stored). */
     fun contentView(history: UserChatHistory): Any = Triple(
         history.user_name,
-        history.chat_history.map { chat ->
+        history.chat_history.sortedBy { it.chat_id }.map { chat ->
             if (chat.messageNodes.isEmpty()) chat.copy(messages = chat.messages.map(ChatTreeRepair::stripMessage), currentVariantPath = emptyList())
             else chat.copy(
                 messages = emptyList(),

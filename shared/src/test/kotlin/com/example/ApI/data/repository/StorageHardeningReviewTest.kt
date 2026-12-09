@@ -48,37 +48,30 @@ class StorageHardeningReviewTest {
     }
 
     @Test
-    fun `a change to an unreadable file is not handed to sync as the new state`() {
-        // Corrupt file with 3 chats' worth of data: the next update writes a 1-chat history and
-        // calls the sync hook, so the upload (LWW today, a 3-way "deleted" diff after T4) spreads
-        // the loss to the account. The preserved .corrupt copy only exists on this device.
-        val file = File(dir, "chat_history_u.json")
-        val good = json.encodeToString(UserChatHistory("u", List(3) { Chat(chat_id = "c$it", preview_name = "p$it", messages = emptyList()) }))
-        file.writeText(good.dropLast(5))
+    fun `an unreadable chat file is never handed to sync nor deleted by later saves`() {
+        // A corrupt chat file: its chat is left out of the history, so a save of a snapshot (which
+        // lacks it) must not record it as deleted, and nothing may upload the corrupt copy
+        val m0 = ChatHistoryManager(dir, json)
+        m0.saveChatHistory("u", UserChatHistory("u", List(3) { Chat(chat_id = "c$it", preview_name = "p$it", messages = emptyList()) }))
+        val file = File(dir, ChatFiles.chatFileName("u", "c0"))
+        val corrupt = file.readText().dropLast(5)
+        file.writeText(corrupt)
         val hooked = mutableListOf<String>()
-        val m = ChatHistoryManager(dir, json) { f -> hooked.add(f.readText()) }
+        val m = ChatHistoryManager(dir, json) { f -> hooked.add(f.name) }
+
         m.createNewChat("u", "new")
-        if (hooked.isNotEmpty()) fail("sync hook fired with a history built from an unreadable file: " +
-            json.decodeFromString<UserChatHistory>(hooked.single()).chat_history.map { it.preview_name })
-        // The change itself is kept locally, and the file is held for the sync engine
-        assertEquals(listOf("new"), m.loadChatHistory("u").chat_history.map { it.preview_name })
+        assertEquals(listOf("new", "p1", "p2"), m.loadChatHistory("u").chat_history.map { it.preview_name }.sorted())
         assertTrue(SyncHolds.isHeld(file))
-
-        // Later writes (the file is readable again) stay off the sync hook while the hold lasts
-        m.createNewChat("u", "second")
         m.saveChatHistory("u", m.loadChatHistory("u"))
-        MessageBranchingManager(m).addUserMessageAsNewNode("u", m.loadChatHistory("u").chat_history.first().chat_id,
-            Message(id = "q", role = "user", text = "q"))
-        assertTrue(hooked.isEmpty(), "sync hook fired while the file is held")
+        m.updateChatHistory("u") { h -> h.copy(chat_history = h.chat_history.filter { it.preview_name != "p1" }) }
 
-        // Once the sync engine released the hold, writes sync again
-        SyncHolds.release(file)
-        m.createNewChat("u", "third")
-        assertEquals(1, hooked.size)
+        assertEquals(corrupt, file.readText(), "the unreadable chat file was written")
+        assertTrue(hooked.none { it == file.name }, "the unreadable chat file was handed to sync")
+        assertEquals(2, hooked.size, "the new chat and the deletion of p1 sync as usual: $hooked")
     }
 
     @Test
-    fun `a corrupt file detected by a plain load holds sync of snapshot saves`() {
+    fun `an unreadable legacy file is kept aside and deletes nothing`() {
         val file = File(dir, "chat_history_u.json")
         file.writeText("{\"user_name\":\"u\",\"chat_history\":[")
         val hooked = mutableListOf<String>()
@@ -86,8 +79,9 @@ class StorageHardeningReviewTest {
         // UI-style: load (empty), edit the snapshot, save it back in full
         val snapshot = m.loadChatHistory("u")
         m.saveChatHistory("u", snapshot.copy(chat_history = listOf(Chat(chat_id = "x", preview_name = "x", messages = emptyList()))))
-        assertTrue(hooked.isEmpty(), "snapshot save of a history loaded from an unreadable file was synced")
-        assertTrue(SyncHolds.isHeld(file))
+        assertEquals(listOf(ChatFiles.chatFileName("u", "x")), hooked, "only the new chat syncs (no chat file records a deletion)")
+        assertTrue(!file.exists())
+        assertTrue(dir.list()!!.any { it.startsWith("chat_history_u.json.corrupt-") })
     }
 
     @Test
@@ -152,15 +146,15 @@ class StorageHardeningReviewTest {
     }
 
     @Test
-    fun `user migration carries the sync hold along with the renamed chat history`() {
+    fun `user migration carries the sync hold along with the renamed chat file`() {
         File(dir, "app_settings.json").writeText(json.encodeToString(
             com.example.ApI.data.model.AppSettings(current_user = "default", selected_provider = "openai", selected_model = "m")))
-        val old = File(dir, "chat_history_default.json")
+        val old = File(dir, ChatFiles.chatFileName("default", "c1"))
         old.writeText("{garbage")
         ChatHistoryManager(dir, json).loadChatHistory("default")
         assertTrue(SyncHolds.isHeld(old))
         UserMigration.migrateToAccount(dir, json, "acct")
-        assertTrue(SyncHolds.isHeld(File(dir, "chat_history_acct.json")))
+        assertTrue(SyncHolds.isHeld(File(dir, ChatFiles.chatFileName("acct", "c1"))))
         assertTrue(!SyncHolds.isHeld(old))
     }
 

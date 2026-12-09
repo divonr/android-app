@@ -1,5 +1,6 @@
 package com.example.ApI.util
 
+import com.example.ApI.data.repository.ChatFiles
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
@@ -20,8 +21,12 @@ object FileLocks {
 
     private val locks = ConcurrentHashMap<String, ReentrantLock>()
 
-    /** The lock that guards [file]. The same instance for every path spelling of one file. */
-    fun lockFor(file: File): ReentrantLock = locks.computeIfAbsent(keyFor(file)) { ReentrantLock() }
+    /**
+     * The lock that guards [file]. The same instance for every path spelling of one file, and
+     * for every file of one user's chat history (see [ChatFiles.lockAlias]).
+     */
+    fun lockFor(file: File): ReentrantLock =
+        locks.computeIfAbsent(keyFor(ChatFiles.lockAlias(file) ?: file)) { ReentrantLock() }
 
     inline fun <T> withLock(file: File, block: () -> T): T = lockFor(file).withLock(block)
 

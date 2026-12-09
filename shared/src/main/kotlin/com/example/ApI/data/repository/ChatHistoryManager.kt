@@ -4,6 +4,7 @@ import com.example.ApI.data.model.*
 import com.example.ApI.util.AppLogger
 import com.example.ApI.util.AtomicFiles
 import com.example.ApI.util.FileLocks
+import com.example.ApI.util.FileStamp
 import com.example.ApI.util.SyncHolds
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.encodeToString
@@ -14,7 +15,7 @@ import java.util.concurrent.locks.ReentrantLock
 
 /**
  * Manages chat history operations: loading, saving, CRUD operations,
- * and import/export functionality.
+ * and import/export functionality. The history is stored one file per chat ([ChatFiles]).
  */
 class ChatHistoryManager(
     private val internalDir: File,
@@ -25,6 +26,9 @@ class ChatHistoryManager(
     companion object {
         private const val TAG = "ChatHistoryManager"
         private const val PARSE_RETRY_DELAY_MS = 50L
+        /** Sorts after every ISO-8601 time: a chat with no messages is the newest. */
+        private const val NO_MESSAGES = "\uFFFF"
+
 
         /** Locks of the chat history files whose transform is running on this thread. */
         private val activeTransforms = object : ThreadLocal<MutableSet<ReentrantLock>>() {
@@ -32,49 +36,184 @@ class ChatHistoryManager(
         }
     }
 
-    fun chatHistoryFile(username: String): File = File(internalDir, "chat_history_$username.json")
+    /**
+     * The single file every chat of [username] was stored in before the split ([ChatFiles]). It
+     * also names the history as a whole: the lock that guards every file of the history is this
+     * file's ([FileLocks] via [ChatFiles.lockAlias]), and [LocalDeletions] records under it.
+     */
+    fun chatHistoryFile(username: String): File = File(internalDir, ChatFiles.legacyFileName(username))
+
+    /** The file that holds chat [chatId] of [username]. */
+    fun chatFile(username: String, chatId: String): File = File(internalDir, ChatFiles.chatFileName(username, chatId))
+
+    /** The file that holds the groups of [username]. */
+    fun groupsFile(username: String): File = File(internalDir, ChatFiles.groupsFileName(username))
+
+    /** Each file's parsed content (as read: messages rebuilt), reused while the file is unchanged. */
+    private class Cached(val stamp: FileStamp, val history: UserChatHistory)
+    private val cache = java.util.concurrent.ConcurrentHashMap<String, Cached>()
 
     /**
-     * Load the chat history of [username]. The returned `user_name` is always [username]
-     * (the file name is authoritative, never the content).
+     * Load the chat history of [username]: the chats of its chat files (deleted ones left out)
+     * and the groups of its groups file. The returned `user_name` is always [username]. Chats are
+     * ordered by activity, the most recent last (a chat with no messages yet counts as the most
+     * recent; equal ones by when their file was written). A chat in a group that does not exist (deleted, or not synced yet) is shown
+     * without a group; its stored group is kept unless a change sets another one.
      *
-     * A missing or empty file is an empty history. A file that cannot be parsed is read once more
-     * (in case another writer was mid-write); if it still fails its exact bytes are preserved as
-     * `chat_history_<user>.json.corrupt-<timestamp>`, sync of the file is held ([SyncHolds]) and
-     * an empty history is returned. Changes saved on top of that empty history stay local until
-     * the sync engine reconciles the file with the remote copy, so they never replace (or, in a
-     * 3-way merge, "delete") the account's chats.
+     * A missing or empty file has no chats. A file that cannot be parsed is read once more (in
+     * case another writer was mid-write); if it still fails its exact bytes are preserved as
+     * `<file>.corrupt-<timestamp>`, sync of the file is held ([SyncHolds]) and it is left out.
+     * Changes saved over it stay local until the sync engine reconciles the file with the remote
+     * copy, so they never replace (or, in a 3-way merge, "delete") the account's copy.
+     *
+     * The legacy single file, when present, is split into the per-chat files first.
      */
-    fun loadChatHistory(username: String): UserChatHistory {
-        val file = chatHistoryFile(username)
-        return FileLocks.withLock(file) { readChatHistory(file, username).history }
+    fun loadChatHistory(username: String): UserChatHistory =
+        FileLocks.withLock(chatHistoryFile(username)) { readChatHistory(username).history }
+
+    /** @param danglingGroups chat id → its stored group, cleared in [history] (no such group) */
+    private class ReadResult(val history: UserChatHistory, val danglingGroups: Map<String, String>)
+
+    private fun readChatHistory(username: String): ReadResult {
+        splitLegacyFile(username)
+        val groups = readFile(groupsFile(username), username)?.groups ?: emptyList()
+        val groupIds = groups.mapTo(HashSet()) { it.group_id }
+        val byId = LinkedHashMap<String, Chat>()
+        val written = HashMap<String, Long>()
+        val dangling = HashMap<String, String>()
+        for (file in ChatFiles.listChatFiles(internalDir, username)) {
+            val content = readFile(file, username) ?: continue
+            val modified = cache[file.path]?.stamp?.modified ?: 0L
+            for (chat in content.chat_history) {
+                if (chat.chat_id in byId) {
+                    AppLogger.w("[$TAG] Chat ${chat.chat_id} of $username found in more than one file; keeping the first")
+                    continue
+                }
+                val group = chat.group
+                written[chat.chat_id] = modified
+                byId[chat.chat_id] = if (group != null && group !in groupIds) {
+                    dangling[chat.chat_id] = group
+                    chat.copy(group = null)
+                } else chat
+            }
+        }
+        // Same activity (e.g. no messages yet): the chat whose file was written last is the newest
+        val chats = byId.values.sortedWith(compareBy<Chat> { activityOf(it) }.thenBy { written[it.chat_id] ?: 0L }.thenBy { it.chat_id })
+        return ReadResult(UserChatHistory(username, chats, groups), dangling)
     }
 
-    private class ReadResult(val history: UserChatHistory, val unreadable: Boolean = false)
-
-    private fun readChatHistory(file: File, username: String): ReadResult {
-        val empty = UserChatHistory(username, emptyList(), emptyList())
-        if (!file.exists()) {
-            AppLogger.d("[$TAG] No chat history file for $username yet")
-            return ReadResult(empty)
+    /** Sort key: the newest message time (ISO-8601 text); a chat with no messages sorts last. */
+    private fun activityOf(chat: Chat): String {
+        var newest = ""
+        fun see(message: Message) {
+            val time = message.datetime ?: return
+            if (time > newest) newest = time
         }
+        if (chat.messageNodes.isEmpty()) {
+            if (chat.messages.isEmpty()) return NO_MESSAGES
+            chat.messages.forEach(::see)
+        } else {
+            chat.messageNodes.forEach { node -> node.variants.forEach { v -> see(v.userMessage); v.responses.forEach(::see) } }
+        }
+        return newest
+    }
+
+    /**
+     * The content of one file of the history, as read (null: missing, or unreadable — preserved
+     * and held, see [loadChatHistory]).
+     */
+    private fun readFile(file: File, username: String): UserChatHistory? {
+        val stamp = FileStamp.of(file) ?: return null
+        cache[file.path]?.takeIf { it.stamp == stamp }?.let { return it.history }
         var lastError: Exception? = null
         var bytes = ByteArray(0)
         for (attempt in 0..1) {
             if (attempt > 0) Thread.sleep(PARSE_RETRY_DELAY_MS)
             try {
+                // Stamp before the read: a file replaced in between is read again next time
+                val before = FileStamp.of(file) ?: return null
                 bytes = file.readBytes()
                 val content = String(bytes, Charsets.UTF_8)
-                if (content.isBlank()) return ReadResult(empty)
-                return ReadResult(json.decodeFromString<UserChatHistory>(content).copy(user_name = username))
+                val history = if (content.isBlank()) UserChatHistory(username, emptyList())
+                    else ChatStorageForm.expand(json.decodeFromString<UserChatHistory>(content)).copy(user_name = username)
+                cache[file.path] = Cached(before, history)
+                return history
+            } catch (e: java.io.FileNotFoundException) {
+                return null
             } catch (e: Exception) {
                 lastError = e
             }
         }
-        AppLogger.e("[$TAG] Failed to load chat history of $username; treating it as empty", lastError ?: Exception("unknown"))
+        cache.remove(file.path)
+        AppLogger.e("[$TAG] Failed to read ${file.name} of $username; leaving it out", lastError ?: Exception("unknown"))
         preserveCorruptFile(file, bytes)
-        if (!SyncHolds.isHeld(file)) SyncHolds.hold(file, "unreadable local chat history (copy kept as ${file.name}.corrupt-*)")
-        return ReadResult(empty, unreadable = true)
+        if (!SyncHolds.isHeld(file)) SyncHolds.hold(file, "unreadable local chat file (copy kept as ${file.name}.corrupt-*)")
+        return null
+    }
+
+    /**
+     * Write [content] (as read: it is stored compacted, [ChatStorageForm]) to [file], the next
+     * read reusing it. @return [file] when its sync is not held (the sync engine is to be told)
+     */
+    private fun writeFile(file: File, content: UserChatHistory): File? = try {
+        AtomicFiles.write(file, json.encodeToString(ChatStorageForm.compact(content)))
+        FileStamp.of(file)?.let { cache[file.path] = Cached(it, content) } ?: cache.remove(file.path)
+        file.takeUnless { SyncHolds.isHeld(it) }
+    } catch (e: IOException) {
+        cache.remove(file.path)
+        AppLogger.e("[$TAG] Failed to write ${file.name}", e)
+        null
+    }
+
+    /**
+     * Split the legacy single file of [username] into one file per chat and the groups file, then
+     * keep it as `<name>.pre-split` (no longer read nor synced). A chat that already has a file
+     * (a split that stopped half way, or a legacy file that came back) is united with it, never
+     * replaced. A hold on the legacy file (an unreadable copy) passes to every file written.
+     */
+    private fun splitLegacyFile(username: String) {
+        val legacy = chatHistoryFile(username)
+        if (!legacy.isFile) return
+        val bytes = try {
+            legacy.readBytes()
+        } catch (e: IOException) {
+            AppLogger.e("[$TAG] Could not read ${legacy.name}; not splitting it now", e)
+            return
+        }
+        val text = String(bytes, Charsets.UTF_8)
+        val history = if (text.isBlank()) UserChatHistory(username, emptyList()) else try {
+            ChatStorageForm.expand(json.decodeFromString<UserChatHistory>(text))
+        } catch (e: Exception) {
+            AppLogger.e("[$TAG] ${legacy.name} is unreadable; keeping it aside unsplit", e)
+            preserveCorruptFile(legacy, bytes)
+            if (!legacy.delete()) AppLogger.w("[$TAG] Could not remove unreadable ${legacy.name}")
+            return
+        }
+        val held = SyncHolds.isHeld(legacy)
+        val written = ArrayList<File>()
+        fun put(file: File, incoming: UserChatHistory) {
+            val existing = readFile(file, username)
+            val content = if (existing == null) incoming
+                else com.example.ApI.data.sync.merge.ChatHistoryMerger.merge(null, existing, incoming).copy(user_name = username)
+            if (held) SyncHolds.hold(file, "split from an unreadable chat history (${legacy.name})")
+            writeFile(file, content)?.let(written::add)
+        }
+        for (chat in history.chat_history) put(chatFile(username, chat.chat_id), UserChatHistory(username, listOf(chat)))
+        if (history.groups.isNotEmpty()) put(groupsFile(username), UserChatHistory(username, emptyList(), history.groups))
+
+        var kept = File(internalDir, legacy.name + ChatFiles.PRE_SPLIT_SUFFIX)
+        if (kept.exists()) kept = File(internalDir, legacy.name + ChatFiles.PRE_SPLIT_SUFFIX + "-" + System.currentTimeMillis())
+        if (!legacy.renameTo(kept)) {
+            try {
+                AtomicFiles.writeBytes(kept, bytes)
+                if (!legacy.delete()) AppLogger.e("[$TAG] Could not remove ${legacy.name} after splitting it", IOException(legacy.path))
+            } catch (e: IOException) {
+                AppLogger.e("[$TAG] Could not keep ${legacy.name} aside after splitting it", e)
+            }
+        }
+        if (held) SyncHolds.release(legacy)
+        AppLogger.i("[$TAG] Split ${legacy.name} into ${history.chat_history.size} chat files (kept as ${kept.name})")
+        written.forEach(onFileWritten)
     }
 
     /** Keep a byte-exact copy of an unreadable chat history file (once per distinct content). */
@@ -95,8 +234,8 @@ class ChatHistoryManager(
     }
 
     /**
-     * Fail loudly when a chat history write runs inside a transform of the same file: the outer
-     * update was computed from the history read before the inner write and would overwrite it.
+     * Fail loudly when a chat history write runs inside a transform of the same history: the
+     * outer update was computed from the history read before the inner write and would overwrite it.
      */
     private fun checkNotInTransform(file: File, username: String) {
         check(FileLocks.lockFor(file) !in activeTransforms.get()) {
@@ -106,26 +245,16 @@ class ChatHistoryManager(
     }
 
     /**
-     * Write [chatHistory] to the file of [username] (atomically, under the file lock), storing
-     * `user_name = username`, then notify the sync engine (unless sync of the file is held).
+     * Replace the chat history of [username] with [chatHistory] (under the history's lock): the
+     * chats that differ are written, the chats it lacks are recorded as deleted, then the sync
+     * engine is told (unless sync of a file is held).
      */
     fun saveChatHistory(username: String, chatHistory: UserChatHistory) {
         if (username.isBlank()) {
             AppLogger.e("[$TAG] saveChatHistory: blank username, not saving")
             return
         }
-        val file = chatHistoryFile(username)
-        checkNotInTransform(file, username)
-        val notify = try {
-            FileLocks.withLock(file) {
-                AtomicFiles.write(file, json.encodeToString(chatHistory.copy(user_name = username)))
-                !SyncHolds.isHeld(file)
-            }
-        } catch (e: IOException) {
-            AppLogger.e("[$TAG] Failed to save chat history of $username", e)
-            return
-        }
-        if (notify) onFileWritten(file)
+        modifyChatHistory(username) { chatHistory.copy(user_name = username) to Unit }
     }
 
     /**
@@ -136,14 +265,15 @@ class ChatHistoryManager(
     fun saveChatHistory(chatHistory: UserChatHistory) = saveChatHistory(chatHistory.user_name, chatHistory)
 
     /**
-     * Load + [transform] + save the chat history of [username] as one step under the file lock,
-     * so concurrent updates (UI, streaming, sync) never lose each other's changes.
+     * Load + [transform] + save the chat history of [username] as one step under the history's
+     * lock, so concurrent updates (UI, streaming, sync) never lose each other's changes.
      * [transform] must be quick and side-effect free (it runs with the lock held and must not
      * call into other files' locks, nor write this chat history itself: a nested
-     * update/save of the same file throws [IllegalStateException]).
-     * Returning an unchanged (equal) history writes nothing.
-     * The sync hook is called after the lock is released, and not at all while sync of the file
-     * is held (see [loadChatHistory] for unreadable files).
+     * update/save of the same history throws [IllegalStateException]).
+     * Only the chats that changed are written (a chat left out is recorded as deleted), and the
+     * groups file only when the groups changed; returning the history unchanged writes nothing.
+     * The sync hook is called after the lock is released, and not for a file whose sync is held
+     * (see [loadChatHistory] for unreadable files).
      *
      * @return the history as saved (or as loaded, when nothing changed)
      */
@@ -168,12 +298,12 @@ class ChatHistoryManager(
      * Returning the loaded history unchanged writes nothing.
      */
     fun <R> modifyChatHistory(username: String, block: (UserChatHistory) -> Pair<UserChatHistory, R>): R {
-        val file = chatHistoryFile(username)
-        checkNotInTransform(file, username)
-        val lock = FileLocks.lockFor(file)
-        var notify = false
-        val result = FileLocks.withLock(file) {
-            val read = readChatHistory(file, username)
+        val lockFile = chatHistoryFile(username)
+        checkNotInTransform(lockFile, username)
+        val lock = FileLocks.lockFor(lockFile)
+        var written: List<File> = emptyList()
+        val result = FileLocks.withLock(lockFile) {
+            val read = readChatHistory(username)
             val current = read.history
             val active = activeTransforms.get()
             active.add(lock)
@@ -182,23 +312,34 @@ class ChatHistoryManager(
             } finally {
                 active.remove(lock)
             }
-            if (updated !== current && updated != current) {
-                if (read.unreadable && !SyncHolds.isHeld(file)) {
-                    // Without a recorded hold the write would be synced as the account's new state
-                    AppLogger.e("[$TAG] Not saving a change to the unreadable chat history of $username (sync hold unavailable)", IOException(file.path))
-                } else {
-                    try {
-                        AtomicFiles.write(file, json.encodeToString(updated.copy(user_name = username)))
-                        notify = !SyncHolds.isHeld(file)
-                    } catch (e: IOException) {
-                        AppLogger.e("[$TAG] Failed to save chat history of $username", e)
-                    }
-                }
-            }
+            if (updated !== current) written = writeChanges(username, read, updated)
             value
         }
-        if (notify) onFileWritten(file)
+        written.forEach(onFileWritten)
         return result
+    }
+
+    /** Write the files of the chats and groups that differ between [read] and [updated]. */
+    private fun writeChanges(username: String, read: ReadResult, updated: UserChatHistory): List<File> {
+        val before = read.history.chat_history.associateBy { it.chat_id }
+        val after = LinkedHashMap<String, Chat>()
+        updated.chat_history.forEach { after[it.chat_id] = it }  // a repeated id: the later copy
+        val written = ArrayList<File>()
+        for ((id, chat) in after) {
+            val old = before[id]
+            if (old === chat || old == chat) continue
+            // A group hidden only because it is missing here stays stored unless changed
+            val dangling = read.danglingGroups[id]
+            val stored = if (dangling != null && chat.group == null && old?.group == null) chat.copy(group = dangling) else chat
+            writeFile(chatFile(username, id), UserChatHistory(username, listOf(stored)))?.let(written::add)
+        }
+        for (id in before.keys) {
+            if (id !in after) writeFile(chatFile(username, id), UserChatHistory(username, emptyList()))?.let(written::add)
+        }
+        if (updated.groups != read.history.groups) {
+            writeFile(groupsFile(username), UserChatHistory(username, emptyList(), updated.groups))?.let(written::add)
+        }
+        return written
     }
 
     fun getChatJson(username: String, chatId: String): String? {
@@ -363,7 +504,7 @@ class ChatHistoryManager(
     fun importChatHistoryJson(raw: ByteArray, targetUsername: String) {
         try {
             val text = raw.toString(Charsets.UTF_8)
-            val imported = json.decodeFromString<UserChatHistory>(text)
+            val imported = ChatStorageForm.expand(json.decodeFromString<UserChatHistory>(text))
             // Sanitize: drop attachments info (local and remote) for every message
             val sanitizedChats = imported.chat_history.map { chat ->
                 val sanitizedMessages = chat.messages.map { msg ->
@@ -408,11 +549,11 @@ class ChatHistoryManager(
         return try {
             // Try parsing as a single Chat first
             val chat = try {
-                json.decodeFromString<Chat>(jsonContent)
+                ChatStorageForm.expand(json.decodeFromString<Chat>(jsonContent))
             } catch (e: Exception) {
                 // If not a single chat, try as UserChatHistory and take first chat
                 val history = json.decodeFromString<UserChatHistory>(jsonContent)
-                history.chat_history.firstOrNull() ?: return null
+                history.chat_history.firstOrNull()?.let(ChatStorageForm::expand) ?: return null
             }
 
             // Sanitize: remove attachments
